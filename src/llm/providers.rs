@@ -1,11 +1,26 @@
-use crate::auth::AuthStore;
+use crate::auth::{is_sensitive_header_name, AuthStore, REDACTED_VALUE};
 use anyhow::{Context, Result};
 use futures_util::future::join_all;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 use std::time::Duration;
+
+fn redact_headers_for_display(headers: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    headers
+        .iter()
+        .map(|(k, v)| {
+            let safe_val = if is_sensitive_header_name(k) {
+                REDACTED_VALUE.to_owned()
+            } else {
+                v.clone()
+            };
+            (k.clone(), safe_val)
+        })
+        .collect()
+}
 
 /// Wire protocol spoken by a model provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -42,7 +57,7 @@ impl ProviderApi {
 }
 
 /// User-defined or overridden provider block under `[providers.<id>]` in `config.toml`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct CustomProviderConfig {
     pub name: Option<String>,
@@ -51,6 +66,22 @@ pub struct CustomProviderConfig {
     pub env: Vec<String>,
     pub models: Vec<String>,
     pub extra_headers: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for CustomProviderConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CustomProviderConfig")
+            .field("name", &self.name)
+            .field("api", &self.api)
+            .field("base_url", &self.base_url)
+            .field("env", &self.env)
+            .field("models", &self.models)
+            .field(
+                "extra_headers",
+                &redact_headers_for_display(&self.extra_headers),
+            )
+            .finish()
+    }
 }
 
 /// Static metadata for built-in mainstream LLM providers.
@@ -289,7 +320,7 @@ impl ModelSpec {
 }
 
 /// Merged runtime provider definition (built-in catalog + optional `[providers.<id>]` overrides).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ProviderDescriptor {
     pub id: String,
     pub name: String,
@@ -302,6 +333,27 @@ pub struct ProviderDescriptor {
     pub extra_headers: BTreeMap<String, String>,
     pub is_builtin: bool,
     pub keyless_local: bool,
+}
+
+impl fmt::Debug for ProviderDescriptor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderDescriptor")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("api", &self.api)
+            .field("base_url", &self.base_url)
+            .field("env_vars", &self.env_vars)
+            .field("default_model", &self.default_model)
+            .field("default_small_model", &self.default_small_model)
+            .field("static_models", &self.static_models)
+            .field(
+                "extra_headers",
+                &redact_headers_for_display(&self.extra_headers),
+            )
+            .field("is_builtin", &self.is_builtin)
+            .field("keyless_local", &self.keyless_local)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -552,7 +604,7 @@ pub fn resolve_provider_credential(
 }
 
 /// Fully resolved endpoint + model + credential ready for an HTTP request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedTarget {
     pub provider_id: String,
     pub provider_name: String,
@@ -562,6 +614,25 @@ pub struct ResolvedTarget {
     pub api_key: Option<String>,
     pub credential_source: CredentialSource,
     pub extra_headers: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for ResolvedTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let masked_key = self.api_key.as_ref().map(|_| REDACTED_VALUE);
+        f.debug_struct("ResolvedTarget")
+            .field("provider_id", &self.provider_id)
+            .field("provider_name", &self.provider_name)
+            .field("api", &self.api)
+            .field("base_url", &self.base_url)
+            .field("model_id", &self.model_id)
+            .field("api_key", &masked_key)
+            .field("credential_source", &self.credential_source)
+            .field(
+                "extra_headers",
+                &redact_headers_for_display(&self.extra_headers),
+            )
+            .finish()
+    }
 }
 
 impl ResolvedTarget {
@@ -628,8 +699,7 @@ pub fn resolve_active_targets(
     let auto_provider = all
         .iter()
         .find(|p| {
-            auth.get_api_key(&p.id).is_some()
-                && p.default_model.as_deref().is_some_and(|m| !m.is_empty())
+            auth.has_api_key(&p.id) && p.default_model.as_deref().is_some_and(|m| !m.is_empty())
         })
         // Priority 2: Standard provider environment variable set
         .or_else(|| {
@@ -854,8 +924,7 @@ pub async fn collect_model_choices(
         // Built-in keyless local providers (`ollama`, `lmstudio`) count as "connected" when:
         // - live `/models` succeeded (daemon is actually running locally), OR
         // - user explicitly configured them in `auth.json` / `config.providers`!
-        let has_explicit_cfg =
-            auth.get_api_key(&prov.id).is_some() || custom_map.contains_key(&prov.id);
+        let has_explicit_cfg = auth.has_api_key(&prov.id) || custom_map.contains_key(&prov.id);
         let is_connected = if prov.is_builtin && prov.keyless_local && !has_explicit_cfg {
             live_opt.as_ref().is_some_and(|m| !m.is_empty())
         } else {
@@ -989,5 +1058,36 @@ mod tests {
         }"#;
         let parsed = parse_models_response("gemini", raw).unwrap();
         assert_eq!(parsed, vec!["gemini-2.5-flash", "gemini-2.5-pro"]);
+    }
+
+    #[test]
+    fn test_resolved_target_debug_redacts_key_and_sensitive_headers() {
+        let mut custom = BTreeMap::new();
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert(
+            "Authorization".to_owned(),
+            "Bearer secret-gateway-token".to_owned(),
+        );
+        hdrs.insert("X-Title".to_owned(), "termbrief".to_owned());
+        custom.insert(
+            "gw".to_owned(),
+            CustomProviderConfig {
+                name: Some("GW".to_owned()),
+                api: ProviderApi::OpenaiCompatible,
+                base_url: "https://gw.example.com/v1".to_owned(),
+                env: Vec::new(),
+                models: vec!["m1".to_owned()],
+                extra_headers: hdrs,
+            },
+        );
+        let mut auth = AuthStore::default();
+        auth.set_api_key("gw", "sk-raw-secret-key-999");
+
+        let (summary, _) = resolve_active_targets("gw/m1", "", &custom, &auth).unwrap();
+        let dbg_str = format!("{summary:?}");
+        assert!(dbg_str.contains(REDACTED_VALUE));
+        assert!(dbg_str.contains("termbrief"));
+        assert!(!dbg_str.contains("sk-raw-secret-key-999"));
+        assert!(!dbg_str.contains("secret-gateway-token"));
     }
 }

@@ -9,7 +9,7 @@ mod redactor;
 mod terminal;
 mod tui;
 
-use crate::auth::{mask_api_key, AuthStore};
+use crate::auth::{mask_api_key, write_atomic_0600, AuthStore};
 use crate::config::{AppPaths, CaptureMode, Config};
 use crate::ipc::{
     notify_session_exit_fast, send_hook_std, send_request, spawn_daemon_detached, IpcRequest,
@@ -799,15 +799,10 @@ async fn handle_config_cmd(paths: &AppPaths, action: ConfigAction) -> Result<()>
                 );
                 return Ok(());
             }
-            if let Some(parent) = paths.config_file.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&paths.config_file, Config::default_commented_toml())?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&paths.config_file, fs::Permissions::from_mode(0o600));
-            }
+            write_atomic_0600(
+                &paths.config_file,
+                Config::default_commented_toml().as_bytes(),
+            )?;
             println!("已初始化配置文件: {}", paths.config_file.display());
             Ok(())
         }
@@ -817,7 +812,8 @@ async fn handle_config_cmd(paths: &AppPaths, action: ConfigAction) -> Result<()>
         }
         ConfigAction::Show => {
             let cfg = Config::load(&paths.config_file)?;
-            println!("{}", toml::to_string_pretty(&cfg)?);
+            let safe_cfg = cfg.redacted_for_display();
+            println!("{}", toml::to_string_pretty(&safe_cfg)?);
             Ok(())
         }
         ConfigAction::Set { key, value } => {

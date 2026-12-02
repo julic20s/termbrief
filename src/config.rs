@@ -1,3 +1,4 @@
+use crate::auth::{is_sensitive_header_name, write_atomic_0600, REDACTED_VALUE};
 use crate::llm::providers::{
     find_builtin_provider, resolve_provider, CustomProviderConfig, ModelSpec, ProviderApi,
 };
@@ -540,6 +541,20 @@ impl Config {
         self.save_preserving_comments(path)
     }
 
+    /// Return a copy of `Config` with sensitive `providers.<id>.extra_headers` values masked
+    /// for safe terminal output (e.g. `tbrief config show`).
+    pub fn redacted_for_display(&self) -> Self {
+        let mut copy = self.clone();
+        for prov in copy.providers.values_mut() {
+            for (k, v) in &mut prov.extra_headers {
+                if is_sensitive_header_name(k) {
+                    *v = REDACTED_VALUE.to_owned();
+                }
+            }
+        }
+        copy
+    }
+
     /// Save configuration atomically while preserving existing block & inline comments in `config.toml`.
     pub fn save_preserving_comments(&self, path: &Path) -> Result<()> {
         self.validate()?;
@@ -772,16 +787,7 @@ impl Config {
         }
 
         let serialized = doc.to_string();
-        let tmp_path = path.with_extension(format!("toml.tmp.{}", std::process::id()));
-        fs::write(&tmp_path, serialized.as_bytes())
-            .with_context(|| format!("Failed to write temp config {:?}", tmp_path))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-        }
-        fs::rename(&tmp_path, path)
-            .with_context(|| format!("Failed to atomically replace config {:?}", path))?;
+        write_atomic_0600(path, serialized.as_bytes())?;
 
         Ok(())
     }
@@ -1092,5 +1098,40 @@ mod tests {
 
         let reloaded = Config::load_file_only(&cfg_path).unwrap();
         assert_eq!(reloaded, cfg);
+    }
+
+    #[test]
+    fn test_redacted_for_display_masks_sensitive_extra_headers() {
+        let mut cfg = Config::default();
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "Authorization".to_string(),
+            "Bearer top-secret-123".to_string(),
+        );
+        headers.insert("x-api-key".to_string(), "sk-custom-456".to_string());
+        headers.insert("X-Title".to_string(), "termbrief-cli".to_string());
+        cfg.providers.insert(
+            "my-gw".to_string(),
+            CustomProviderConfig {
+                name: Some("GW".to_string()),
+                api: ProviderApi::OpenaiCompatible,
+                base_url: "https://gw.example.com/v1".to_string(),
+                env: Vec::new(),
+                models: Vec::new(),
+                extra_headers: headers,
+            },
+        );
+
+        let safe = cfg.redacted_for_display();
+        let gw = &safe.providers["my-gw"];
+        assert_eq!(gw.extra_headers["Authorization"], REDACTED_VALUE);
+        assert_eq!(gw.extra_headers["x-api-key"], REDACTED_VALUE);
+        assert_eq!(gw.extra_headers["X-Title"], "termbrief-cli");
+
+        // Original config remains intact for actual HTTP calls
+        assert_eq!(
+            cfg.providers["my-gw"].extra_headers["Authorization"],
+            "Bearer top-secret-123"
+        );
     }
 }
