@@ -9,7 +9,10 @@ mod terminal;
 mod tui;
 
 use crate::config::{AppPaths, CaptureMode, Config};
-use crate::ipc::{send_request, spawn_daemon_detached, IpcRequest, IpcResponse};
+use crate::ipc::{
+    notify_session_exit_fast, send_hook_std, send_request, spawn_daemon_detached, IpcRequest,
+    IpcResponse,
+};
 use crate::llm::LlmClient;
 use crate::memory::SessionSnapshot;
 use crate::redactor::RedactorEngine;
@@ -17,8 +20,7 @@ use crate::terminal::{cached_title_file, detect_current_terminal};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::net::UnixStream as StdUnixStream;
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -169,6 +171,8 @@ enum HookEvent {
         #[arg(long, default_value = "zsh")]
         shell: String,
         #[arg(long)]
+        pid: Option<u32>,
+        #[arg(long)]
         cwd: String,
         #[arg(long)]
         cmd: String,
@@ -263,6 +267,7 @@ fn handle_hook_fast(paths: &AppPaths, event: HookEvent) -> Result<()> {
         HookEvent::Preexec {
             session,
             shell,
+            pid,
             cwd,
             cmd,
         } => {
@@ -270,6 +275,7 @@ fn handle_hook_fast(paths: &AppPaths, event: HookEvent) -> Result<()> {
             IpcRequest::Preexec {
                 session_id: session,
                 shell,
+                pid,
                 command: cmd,
                 cwd,
                 git_root: None,
@@ -292,9 +298,10 @@ fn handle_hook_fast(paths: &AppPaths, event: HookEvent) -> Result<()> {
             git_root: None,
             git_branch: None,
         },
-        HookEvent::Exit { session } => IpcRequest::SessionExit {
-            session_id: session,
-        },
+        HookEvent::Exit { session } => {
+            notify_session_exit_fast(paths, &session);
+            return Ok(());
+        }
     };
 
     if send_hook_std(&paths.socket_file, &req).is_ok() {
@@ -309,20 +316,6 @@ fn handle_hook_fast(paths: &AppPaths, event: HookEvent) -> Result<()> {
             break;
         }
     }
-    Ok(())
-}
-
-fn send_hook_std(sock_path: &std::path::Path, req: &IpcRequest) -> Result<()> {
-    let mut stream = StdUnixStream::connect(sock_path)?;
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(80)));
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(80)));
-    let mut payload = serde_json::to_string(req)?;
-    payload.push('\n');
-    stream.write_all(payload.as_bytes())?;
-    stream.flush()?;
-    let mut reader = BufReader::new(stream);
-    let mut ack = String::new();
-    let _ = reader.read_line(&mut ack);
     Ok(())
 }
 

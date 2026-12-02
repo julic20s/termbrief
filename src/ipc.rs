@@ -1,10 +1,15 @@
-use crate::config::AppPaths;
-use crate::memory::{SessionRecord, SessionSnapshot};
+use crate::config::{AppPaths, Config};
+use crate::memory::{MemoryStore, SessionRecord, SessionSnapshot};
+use crate::terminal::{cached_title_file, pty_screen_file};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream as StdUnixStream;
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
 use tokio::net::UnixStream;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -13,6 +18,8 @@ pub enum IpcRequest {
     Preexec {
         session_id: String,
         shell: String,
+        #[serde(default)]
+        pid: Option<u32>,
         command: String,
         cwd: String,
         git_root: Option<String>,
@@ -128,7 +135,7 @@ async fn exchange_on_stream(stream: UnixStream, req: &IpcRequest) -> Result<IpcR
         .context("Failed to write IPC request")?;
     writer.flush().await?;
 
-    let mut buf_reader = BufReader::new(reader);
+    let mut buf_reader = TokioBufReader::new(reader);
     let mut resp_line = String::new();
     buf_reader
         .read_line(&mut resp_line)
@@ -167,4 +174,41 @@ pub fn spawn_daemon_detached(paths: &AppPaths) -> Result<()> {
 
     let _child = cmd.spawn().context("Failed to spawn background tbriefd daemon")?;
     Ok(())
+}
+
+/// Ultra-fast synchronous stdlib Unix socket sender (< 1ms, zero async runtime overhead).
+pub fn send_hook_std(sock_path: &Path, req: &IpcRequest) -> Result<()> {
+    let mut stream = StdUnixStream::connect(sock_path)?;
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(80)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(80)));
+    let mut payload = serde_json::to_string(req)?;
+    payload.push('\n');
+    stream.write_all(payload.as_bytes())?;
+    stream.flush()?;
+    let mut reader = BufReader::new(stream);
+    let mut ack = String::new();
+    let _ = reader.read_line(&mut ack);
+    Ok(())
+}
+
+/// Notify daemon of session exit if online; if daemon is offline, clean up runtime files and
+/// mark the session exited directly in SQLite without spawning a new daemon process.
+pub fn notify_session_exit_fast(paths: &AppPaths, session_id: &str) {
+    let req = IpcRequest::SessionExit {
+        session_id: session_id.to_string(),
+    };
+    if send_hook_std(&paths.socket_file, &req).is_ok() {
+        return;
+    }
+
+    let _ = fs::remove_file(cached_title_file(paths, session_id));
+    let _ = fs::remove_file(pty_screen_file(paths, session_id));
+    if paths.db_file.exists() {
+        let mem_cfg = Config::load(&paths.config_file)
+            .map(|c| c.memory)
+            .unwrap_or_default();
+        if let Ok(store) = MemoryStore::open(&paths.db_file, mem_cfg) {
+            let _ = store.mark_session_exited(session_id);
+        }
+    }
 }

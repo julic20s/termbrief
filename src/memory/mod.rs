@@ -98,6 +98,8 @@ impl Episode {
 pub struct SessionRecord {
     pub session_id: String,
     pub shell: String,
+    #[serde(default)]
+    pub pid: Option<u32>,
     pub tty: Option<String>,
     pub term_program: Option<String>,
     pub pane_id: Option<String>,
@@ -110,6 +112,75 @@ pub struct SessionRecord {
     pub last_payload: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+    #[serde(default)]
+    pub exited_at: Option<i64>,
+}
+
+const SESSION_SELECT_COLS: &str = "session_id, shell, pid, tty, term_program, pane_id, window_group_id, cwd, git_root, paused, pinned_title, l1_json, last_payload, created_at, updated_at, exited_at";
+
+/// Extract embedded root PID from standard session IDs (`tbrief-<pid>-<ts>` or `tbrief-<shell>-<pid>-<ts>`).
+pub fn extract_pid_from_session_id(session_id: &str) -> Option<u32> {
+    let parts: Vec<&str> = session_id.split('-').collect();
+    let pid_str = match parts.as_slice() {
+        ["tbrief", pid_s, ts_s] if ts_s.chars().all(|c| c.is_ascii_digit()) => *pid_s,
+        ["tbrief", _shell, pid_s, ts_s] if ts_s.chars().all(|c| c.is_ascii_digit()) => *pid_s,
+        _ => return None,
+    };
+    pid_str.parse::<u32>().ok().filter(|&p| p > 0)
+}
+
+pub fn system_boot_time_secs() -> Option<i64> {
+    static BOOT_TS: OnceLock<Option<i64>> = OnceLock::new();
+    *BOOT_TS.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        {
+            let content = std::fs::read_to_string("/proc/stat").ok()?;
+            for line in content.lines() {
+                if let Some(rest) = line.strip_prefix("btime ") {
+                    if let Ok(ts) = rest.trim().parse::<i64>() {
+                        return Some(ts);
+                    }
+                }
+            }
+            None
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    })
+}
+
+pub fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let stat_path = format!("/proc/{}/stat", pid);
+        let Ok(stat_content) = std::fs::read_to_string(&stat_path) else {
+            return false;
+        };
+        if let Some(rparen) = stat_content.rfind(')') {
+            let after = stat_content[rparen + 1..].trim_start();
+            if after.starts_with('Z') || after.starts_with('X') {
+                return false;
+            }
+        }
+    }
+    #[cfg(unix)]
+    unsafe {
+        if libc::kill(pid as libc::pid_t, 0) == 0 {
+            true
+        } else {
+            let err = std::io::Error::last_os_error().raw_os_error();
+            err != Some(libc::ESRCH) && err != Some(libc::EPERM)
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -150,6 +221,7 @@ impl MemoryStore {
             CREATE TABLE IF NOT EXISTS sessions (
                 session_id TEXT PRIMARY KEY,
                 shell TEXT NOT NULL,
+                pid INTEGER,
                 tty TEXT,
                 term_program TEXT,
                 pane_id TEXT,
@@ -161,7 +233,8 @@ impl MemoryStore {
                 l1_json TEXT NOT NULL DEFAULT '{}',
                 last_payload TEXT,
                 created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
+                updated_at INTEGER NOT NULL,
+                exited_at INTEGER
             );
 
             CREATE TABLE IF NOT EXISTS l0_events (
@@ -194,6 +267,28 @@ impl MemoryStore {
                 ON l2_episodes(session_id, id);
             "#,
         )?;
+
+        // Live schema migration for existing SQLite databases created by earlier versions
+        let mut existing_cols = std::collections::HashSet::new();
+        {
+            let mut stmt = self.conn.prepare("PRAGMA table_info(sessions)")?;
+            let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            for name in names.flatten() {
+                existing_cols.insert(name);
+            }
+        }
+        if !existing_cols.contains("pid") {
+            self.conn
+                .execute("ALTER TABLE sessions ADD COLUMN pid INTEGER", [])?;
+        }
+        if !existing_cols.contains("exited_at") {
+            self.conn
+                .execute("ALTER TABLE sessions ADD COLUMN exited_at INTEGER", [])?;
+        }
+        self.conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_active ON sessions(exited_at, updated_at DESC);",
+        )?;
+
         Ok(())
     }
 
@@ -202,6 +297,7 @@ impl MemoryStore {
         &self,
         session_id: &str,
         shell: &str,
+        pid: Option<u32>,
         tty: Option<&str>,
         term_program: Option<&str>,
         pane_id: Option<&str>,
@@ -210,23 +306,31 @@ impl MemoryStore {
         git_root: Option<&str>,
     ) -> Result<SessionRecord> {
         let now = chrono::Utc::now().timestamp();
+        let inferred_pid = extract_pid_from_session_id(session_id).or(pid);
         if let Some(existing) = self.get_session(session_id)? {
+            let resolved_pid = match existing.pid {
+                Some(old_p) if is_pid_alive(old_p) => Some(old_p),
+                _ => inferred_pid.or(existing.pid),
+            };
             self.conn.execute(
                 r#"
                 UPDATE sessions
                 SET shell = ?2,
-                    tty = COALESCE(?3, tty),
-                    term_program = COALESCE(?4, term_program),
-                    pane_id = COALESCE(?5, pane_id),
-                    window_group_id = COALESCE(?6, window_group_id),
-                    cwd = CASE WHEN ?7 != '' THEN ?7 ELSE cwd END,
-                    git_root = ?8,
-                    updated_at = ?9
+                    pid = ?3,
+                    tty = COALESCE(?4, tty),
+                    term_program = COALESCE(?5, term_program),
+                    pane_id = COALESCE(?6, pane_id),
+                    window_group_id = COALESCE(?7, window_group_id),
+                    cwd = CASE WHEN ?8 != '' THEN ?8 ELSE cwd END,
+                    git_root = ?9,
+                    updated_at = ?10,
+                    exited_at = NULL
                 WHERE session_id = ?1
                 "#,
                 params![
                     session_id,
                     shell,
+                    resolved_pid.map(i64::from),
                     tty,
                     term_program,
                     pane_id,
@@ -248,13 +352,14 @@ impl MemoryStore {
         self.conn.execute(
             r#"
             INSERT INTO sessions (
-                session_id, shell, tty, term_program, pane_id, window_group_id,
-                cwd, git_root, paused, pinned_title, l1_json, created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, NULL, ?9, ?10, ?10)
+                session_id, shell, pid, tty, term_program, pane_id, window_group_id,
+                cwd, git_root, paused, pinned_title, l1_json, created_at, updated_at, exited_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, NULL, ?10, ?11, ?11, NULL)
             "#,
             params![
                 session_id,
                 shell,
+                inferred_pid.map(i64::from),
                 tty,
                 term_program,
                 pane_id,
@@ -269,41 +374,135 @@ impl MemoryStore {
             .context("Newly inserted session missing")
     }
 
+    pub fn update_session_cwd(
+        &self,
+        session_id: &str,
+        cwd: &str,
+        git_root: Option<&str>,
+    ) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        self.conn.execute(
+            r#"
+            UPDATE sessions
+            SET cwd = CASE WHEN ?2 != '' THEN ?2 ELSE cwd END,
+                git_root = ?3,
+                updated_at = ?4
+            WHERE session_id = ?1 AND exited_at IS NULL
+            "#,
+            params![session_id, cwd, git_root, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_session_exited(&self, session_id: &str) -> Result<bool> {
+        let Some(mut rec) = self.get_session(session_id)? else {
+            return Ok(false);
+        };
+        if rec.exited_at.is_some() {
+            return Ok(false);
+        }
+        let now = chrono::Utc::now().timestamp();
+        if rec.l1.status == SessionStatus::Running {
+            rec.l1.status = SessionStatus::Idle;
+        }
+        let l1_json = serde_json::to_string(&rec.l1)?;
+        let changed = self.conn.execute(
+            r#"
+            UPDATE sessions
+            SET exited_at = ?2, l1_json = ?3
+            WHERE session_id = ?1 AND exited_at IS NULL
+            "#,
+            params![session_id, now, l1_json],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Inspect all currently un-exited sessions and mark any whose owning process or TTY
+    /// no longer exists (e.g. after `kill -9`, terminal crash, or OS reboot) as exited.
+    pub fn reap_dead_sessions(&self) -> Result<Vec<String>> {
+        let sql = format!(
+            "SELECT {} FROM sessions WHERE exited_at IS NULL",
+            SESSION_SELECT_COLS
+        );
+        let candidates = {
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map([], Self::map_session_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+
+        let boot_ts = system_boot_time_secs();
+        let mut reaped = Vec::new();
+
+        for rec in candidates {
+            let pre_boot = boot_ts
+                .is_some_and(|b| rec.updated_at + 2 < b && rec.created_at + 2 < b);
+
+            let pid_opt = rec
+                .pid
+                .or_else(|| extract_pid_from_session_id(&rec.session_id));
+
+            let is_dead = if pre_boot {
+                true
+            } else if let Some(pid) = pid_opt {
+                !is_pid_alive(pid)
+            } else if let Some(ref tty) = rec.tty {
+                !tty.is_empty() && !Path::new(tty).exists()
+            } else {
+                false
+            };
+
+            if is_dead {
+                if self.mark_session_exited(&rec.session_id)? {
+                    reaped.push(rec.session_id);
+                }
+            } else if rec.pid.is_none() {
+                if let Some(inferred) = pid_opt {
+                    let _ = self.conn.execute(
+                        "UPDATE sessions SET pid = ?2 WHERE session_id = ?1 AND pid IS NULL",
+                        params![rec.session_id, i64::from(inferred)],
+                    );
+                }
+            }
+        }
+
+        Ok(reaped)
+    }
+
     pub fn get_session(&self, session_id: &str) -> Result<Option<SessionRecord>> {
+        let sql = format!(
+            "SELECT {} FROM sessions WHERE session_id = ?1",
+            SESSION_SELECT_COLS
+        );
         self.conn
-            .query_row(
-                r#"
-                SELECT session_id, shell, tty, term_program, pane_id, window_group_id,
-                       cwd, git_root, paused, pinned_title, l1_json, last_payload,
-                       created_at, updated_at
-                FROM sessions
-                WHERE session_id = ?1
-                "#,
-                params![session_id],
-                Self::map_session_row,
-            )
+            .query_row(&sql, params![session_id], Self::map_session_row)
             .optional()
             .map_err(Into::into)
     }
 
     fn map_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
-        let l1_str: String = row.get(10)?;
+        let l1_str: String = row.get(11)?;
         let l1: WorkingMemory = serde_json::from_str(&l1_str).unwrap_or_default();
         Ok(SessionRecord {
             session_id: row.get(0)?,
             shell: row.get(1)?,
-            tty: row.get(2)?,
-            term_program: row.get(3)?,
-            pane_id: row.get(4)?,
-            window_group_id: row.get(5)?,
-            cwd: row.get(6)?,
-            git_root: row.get(7)?,
-            paused: row.get::<_, i64>(8)? != 0,
-            pinned_title: row.get(9)?,
+            pid: row
+                .get::<_, Option<i64>>(2)?
+                .and_then(|p| u32::try_from(p).ok()),
+            tty: row.get(3)?,
+            term_program: row.get(4)?,
+            pane_id: row.get(5)?,
+            window_group_id: row.get(6)?,
+            cwd: row.get(7)?,
+            git_root: row.get(8)?,
+            paused: row.get::<_, i64>(9)? != 0,
+            pinned_title: row.get(10)?,
             l1,
-            last_payload: row.get(11)?,
-            created_at: row.get(12)?,
-            updated_at: row.get(13)?,
+            last_payload: row.get(12)?,
+            created_at: row.get(13)?,
+            updated_at: row.get(14)?,
+            exited_at: row.get(15)?,
         })
     }
 
@@ -561,16 +760,11 @@ impl MemoryStore {
 
     pub fn list_active_sessions(&self, max_age_secs: i64) -> Result<Vec<SessionRecord>> {
         let cutoff = chrono::Utc::now().timestamp() - max_age_secs;
-        let mut stmt = self.conn.prepare(
-            r#"
-            SELECT session_id, shell, tty, term_program, pane_id, window_group_id,
-                   cwd, git_root, paused, pinned_title, l1_json, last_payload,
-                   created_at, updated_at
-            FROM sessions
-            WHERE updated_at >= ?1
-            ORDER BY updated_at DESC
-            "#,
-        )?;
+        let sql = format!(
+            "SELECT {} FROM sessions WHERE exited_at IS NULL AND updated_at >= ?1 ORDER BY updated_at DESC",
+            SESSION_SELECT_COLS
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
             .query_map(params![cutoff], Self::map_session_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -579,16 +773,11 @@ impl MemoryStore {
 
     pub fn list_sibling_panes(&self, window_group_id: &str) -> Result<Vec<SessionRecord>> {
         let cutoff = chrono::Utc::now().timestamp() - 86400;
-        let mut stmt = self.conn.prepare(
-            r#"
-            SELECT session_id, shell, tty, term_program, pane_id, window_group_id,
-                   cwd, git_root, paused, pinned_title, l1_json, last_payload,
-                   created_at, updated_at
-            FROM sessions
-            WHERE window_group_id = ?1 AND updated_at >= ?2
-            ORDER BY updated_at DESC
-            "#,
-        )?;
+        let sql = format!(
+            "SELECT {} FROM sessions WHERE window_group_id = ?1 AND exited_at IS NULL AND updated_at >= ?2 ORDER BY updated_at DESC",
+            SESSION_SELECT_COLS
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
             .query_map(params![window_group_id, cutoff], Self::map_session_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -698,6 +887,7 @@ mod tests {
             .upsert_session(
                 "sess-1",
                 "zsh",
+                Some(std::process::id()),
                 Some("/dev/pts/1"),
                 Some("xterm-256color"),
                 None,
@@ -762,5 +952,116 @@ mod tests {
         assert_eq!(snap.session.l1.window_title, "部署 Nginx 配置");
         assert_eq!(snap.l2_episodes.len(), 1);
         assert!(snap.l2_episodes[0].summary.contains("auth::login"));
+    }
+
+    #[test]
+    fn test_extract_pid_from_session_id() {
+        assert_eq!(
+            extract_pid_from_session_id("tbrief-1545143-1796199017034"),
+            Some(1545143)
+        );
+        assert_eq!(
+            extract_pid_from_session_id("tbrief-zsh-1471702-1796190233"),
+            Some(1471702)
+        );
+        assert_eq!(
+            extract_pid_from_session_id("tbrief-bash-4242-1700000000"),
+            Some(4242)
+        );
+        assert_eq!(extract_pid_from_session_id("custom-session-name"), None);
+        assert_eq!(extract_pid_from_session_id("tbrief-0-1700000000"), None);
+    }
+
+    #[test]
+    fn test_session_exit_and_dead_pid_reaping_with_legacy_migration() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("legacy.db");
+
+        // 1. Seed a legacy v0.1.0 schema without `pid` or `exited_at` columns
+        {
+            let raw_conn = Connection::open(&db_path).unwrap();
+            raw_conn
+                .execute_batch(
+                    r#"
+                    CREATE TABLE sessions (
+                        session_id TEXT PRIMARY KEY,
+                        shell TEXT NOT NULL,
+                        tty TEXT,
+                        term_program TEXT,
+                        pane_id TEXT,
+                        window_group_id TEXT,
+                        cwd TEXT NOT NULL DEFAULT '',
+                        git_root TEXT,
+                        paused INTEGER NOT NULL DEFAULT 0,
+                        pinned_title TEXT,
+                        l1_json TEXT NOT NULL DEFAULT '{}',
+                        last_payload TEXT,
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL
+                    );
+                    "#,
+                )
+                .unwrap();
+
+            let now = chrono::Utc::now().timestamp();
+            let running_l1 = serde_json::to_string(&WorkingMemory {
+                window_title: "已关闭窗口".into(),
+                status: SessionStatus::Running,
+                ..WorkingMemory::default()
+            })
+            .unwrap();
+            let live_sid = format!("tbrief-{}-1796199000000", std::process::id());
+
+            raw_conn
+                .execute(
+                    "INSERT INTO sessions (session_id, shell, cwd, l1_json, created_at, updated_at) VALUES (?1, 'zsh', '~/dead', ?2, ?3, ?3)",
+                    params!["tbrief-99999999-1796198000000", running_l1, now],
+                )
+                .unwrap();
+            raw_conn
+                .execute(
+                    "INSERT INTO sessions (session_id, shell, cwd, l1_json, created_at, updated_at) VALUES (?1, 'zsh', '~/alive', '{}', ?2, ?2)",
+                    params![live_sid, now],
+                )
+                .unwrap();
+        }
+
+        // 2. Open with MemoryStore (triggers automatic ALTER TABLE migration) and reap dead sessions
+        let store = MemoryStore::open(&db_path, MemoryConfig::default()).unwrap();
+        let reaped = store.reap_dead_sessions().unwrap();
+        assert_eq!(reaped, vec!["tbrief-99999999-1796198000000".to_string()]);
+
+        // Dead session should no longer appear in active list, and its Running status converged to Idle
+        let active = store.list_active_sessions(86400).unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].cwd, "~/alive");
+
+        let dead_snap = store
+            .get_snapshot("tbrief-99999999-1796198000000")
+            .unwrap()
+            .unwrap();
+        assert!(dead_snap.session.exited_at.is_some());
+        assert_eq!(dead_snap.session.l1.status, SessionStatus::Idle);
+
+        // 3. Explicit SessionExit hides the live session from active & sibling lists, while upsert revives it
+        let live_sid = active[0].session_id.clone();
+        assert!(store.mark_session_exited(&live_sid).unwrap());
+        assert!(store.list_active_sessions(86400).unwrap().is_empty());
+
+        store
+            .upsert_session(
+                &live_sid,
+                "zsh",
+                Some(std::process::id()),
+                None,
+                None,
+                None,
+                Some("@1"),
+                "~/alive",
+                None,
+            )
+            .unwrap();
+        assert_eq!(store.list_active_sessions(86400).unwrap().len(), 1);
+        assert_eq!(store.list_sibling_panes("@1").unwrap().len(), 1);
     }
 }

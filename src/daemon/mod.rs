@@ -47,6 +47,7 @@ pub struct DaemonRuntime {
     llm: Mutex<Arc<LlmClient>>,
     store: Mutex<MemoryStore>,
     sessions: Mutex<HashMap<String, LiveSessionState>>,
+    recently_exited: Mutex<HashMap<String, Instant>>,
     last_activity: Mutex<Instant>,
     shutdown_flag: AtomicBool,
     config_generation: AtomicU64,
@@ -61,6 +62,13 @@ impl DaemonRuntime {
         let llm = Arc::new(LlmClient::new(cfg.llm.clone())?);
         let store = MemoryStore::open(&paths.db_file, cfg.memory.clone())?;
         let _ = store.prune_expired();
+        if let Ok(reaped) = store.reap_dead_sessions() {
+            for sid in reaped {
+                let _ = fs::remove_file(cached_title_file(&paths, &sid));
+                let _ = fs::remove_file(pty_screen_file(&paths, &sid));
+                info!("[{}] startup_reaped | stale session marked exited", sid);
+            }
+        }
         let initial_raw = fs::read_to_string(&paths.config_file).unwrap_or_default();
 
         Ok(Arc::new(Self {
@@ -70,6 +78,7 @@ impl DaemonRuntime {
             llm: Mutex::new(llm),
             store: Mutex::new(store),
             sessions: Mutex::new(HashMap::new()),
+            recently_exited: Mutex::new(HashMap::new()),
             last_activity: Mutex::new(Instant::now()),
             shutdown_flag: AtomicBool::new(false),
             config_generation: AtomicU64::new(1),
@@ -80,6 +89,57 @@ impl DaemonRuntime {
 
     async fn touch_activity(&self) {
         *self.last_activity.lock().await = Instant::now();
+    }
+
+    async fn cleanup_exited_session(&self, session_id: &str, reason: &str) {
+        {
+            let mut recent = self.recently_exited.lock().await;
+            let now = Instant::now();
+            recent.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(60));
+            recent.insert(session_id.to_string(), now);
+        }
+        self.sessions.lock().await.remove(session_id);
+        let _ = fs::remove_file(cached_title_file(&self.paths, session_id));
+        let _ = fs::remove_file(pty_screen_file(&self.paths, session_id));
+        match self.store.lock().await.mark_session_exited(session_id) {
+            Ok(true) => info!("[{}] session_exit | reason={}", session_id, reason),
+            Ok(false) => debug!("[{}] session_exit | already exited ({})", session_id, reason),
+            Err(e) => warn!("[{}] failed to mark session exited: {}", session_id, e),
+        }
+    }
+
+    async fn reap_stale_sessions(&self) {
+        let reaped = match self.store.lock().await.reap_dead_sessions() {
+            Ok(list) => list,
+            Err(e) => {
+                warn!("Failed to reap dead sessions: {}", e);
+                return;
+            }
+        };
+        if reaped.is_empty() {
+            return;
+        }
+        let mut sessions = self.sessions.lock().await;
+        for sid in reaped {
+            sessions.remove(&sid);
+            let _ = fs::remove_file(cached_title_file(&self.paths, &sid));
+            let _ = fs::remove_file(pty_screen_file(&self.paths, &sid));
+            info!("[{}] session_reaped | process no longer alive", sid);
+        }
+    }
+
+    async fn is_in_exit_cooldown(&self, session_id: &str, raw_cmd: &str) -> bool {
+        let mut recent = self.recently_exited.lock().await;
+        if let Some(&exit_inst) = recent.get(session_id) {
+            let elapsed = exit_inst.elapsed();
+            let base = extract_base_command(raw_cmd);
+            if elapsed < Duration::from_secs(2) || matches!(base, "exit" | "logout") {
+                return true;
+            }
+            // Genuine command in surviving parent shell after nested shell exited
+            recent.remove(session_id);
+        }
+        false
     }
 
     /// Hot-reload configuration atomically. If `skip_if_unchanged` is true and file content
@@ -207,6 +267,7 @@ pub async fn run_daemon_server(paths: AppPaths, cfg: Config) -> Result<()> {
             if ticker_state.shutdown_flag.load(Ordering::Relaxed) {
                 break;
             }
+            ticker_state.reap_stale_sessions().await;
             poll_long_running_commands(Arc::clone(&ticker_state)).await;
 
             let idle_limit = ticker_state.cfg.lock().await.daemon.idle_exit_secs;
@@ -388,6 +449,7 @@ async fn dispatch_request(state: Arc<DaemonRuntime>, req: IpcRequest) -> IpcResp
         IpcRequest::Preexec {
             session_id,
             shell,
+            pid,
             command,
             cwd,
             git_root,
@@ -403,6 +465,7 @@ async fn dispatch_request(state: Arc<DaemonRuntime>, req: IpcRequest) -> IpcResp
                     bg,
                     session_id,
                     shell,
+                    pid,
                     command,
                     cwd,
                     git_root,
@@ -445,9 +508,7 @@ async fn dispatch_request(state: Arc<DaemonRuntime>, req: IpcRequest) -> IpcResp
             IpcResponse::Ack
         }
         IpcRequest::SessionExit { session_id } => {
-            state.sessions.lock().await.remove(&session_id);
-            let _ = fs::remove_file(cached_title_file(&state.paths, &session_id));
-            let _ = fs::remove_file(pty_screen_file(&state.paths, &session_id));
+            state.cleanup_exited_session(&session_id, "hook").await;
             IpcResponse::Ack
         }
         IpcRequest::SetPaused { session_id, paused } => {
@@ -548,6 +609,7 @@ async fn dispatch_request(state: Arc<DaemonRuntime>, req: IpcRequest) -> IpcResp
             }
         }
         IpcRequest::ListSessions { max_age_secs } => {
+            state.reap_stale_sessions().await;
             match state.store.lock().await.list_active_sessions(max_age_secs) {
                 Ok(sessions) => IpcResponse::Sessions { sessions },
                 Err(e) => IpcResponse::Error {
@@ -563,6 +625,7 @@ async fn handle_preexec(
     state: Arc<DaemonRuntime>,
     session_id: String,
     shell: String,
+    pid: Option<u32>,
     raw_cmd: String,
     raw_cwd: String,
     git_root: Option<String>,
@@ -571,6 +634,11 @@ async fn handle_preexec(
     term_program: Option<String>,
     pane_id: Option<String>,
 ) -> Result<()> {
+    if state.is_in_exit_cooldown(&session_id, &raw_cmd).await {
+        debug!("[{}] cmd_start ignored (session just exited)", session_id);
+        return Ok(());
+    }
+
     let cfg = state.cfg.lock().await.clone();
     let redactor = state.redactor.lock().await.clone();
 
@@ -596,6 +664,14 @@ async fn handle_preexec(
     } else {
         None
     };
+
+    if state.is_in_exit_cooldown(&session_id, &raw_cmd).await {
+        debug!(
+            "[{}] cmd_start aborted after window lookup (session exited)",
+            session_id
+        );
+        return Ok(());
+    }
 
     let (safe_cwd, safe_git_root, safe_cmd, omit_output) = {
         let mut sessions = state.sessions.lock().await;
@@ -629,6 +705,7 @@ async fn handle_preexec(
     let session_rec = state.store.lock().await.upsert_session(
         &session_id,
         &shell,
+        pid,
         tty.as_deref(),
         term_program.as_deref(),
         pane_id.as_deref(),
@@ -714,6 +791,10 @@ async fn handle_precmd(
     let Some(session_rec) = state.store.lock().await.get_session(&session_id)? else {
         return Ok(());
     };
+    if session_rec.exited_at.is_some() {
+        debug!("[{}] cmd_end ignored (session already exited)", session_id);
+        return Ok(());
+    }
     if session_rec.paused {
         debug!("[{}] cmd_end ignored (session paused)", session_id);
         return Ok(());
@@ -798,14 +879,9 @@ async fn handle_precmd(
             live.last_git_root = safe_git.clone();
         }
 
-        // Update session cwd
-        let _ = state.store.lock().await.upsert_session(
+        // Update session cwd without resurrecting an exited session
+        let _ = state.store.lock().await.update_session_cwd(
             &session_id,
-            &session_rec.shell,
-            session_rec.tty.as_deref(),
-            session_rec.term_program.as_deref(),
-            session_rec.pane_id.as_deref(),
-            session_rec.window_group_id.as_deref(),
             &safe_cwd,
             safe_git.as_deref(),
         );
@@ -1131,6 +1207,9 @@ async fn execute_summary_inner(
         let Some(rec) = store.get_session(session_id)? else {
             return Ok(());
         };
+        if rec.exited_at.is_some() {
+            return Ok(());
+        }
         let mut unsummarized = store.get_unsummarized_l0(session_id)?;
         if unsummarized.is_empty() && force {
             unsummarized = store.get_recent_l0(session_id, 5)?;
@@ -1223,6 +1302,21 @@ async fn execute_summary_inner(
         episode_started_at: session_rec.l1.episode_started_at,
     };
 
+    // Abort if session exited while LLM request was in flight so we don't resurrect `.title` or write to closed/reused TTY
+    {
+        let store = state.store.lock().await;
+        if store
+            .get_session(session_id)?
+            .is_none_or(|r| r.exited_at.is_some())
+        {
+            debug!(
+                "[{}] summary_aborted | session exited while LLM call was in flight",
+                session_id
+            );
+            return Ok(());
+        }
+    }
+
     let consumed_ids: Vec<i64> = l0_events.iter().map(|e| e.id).collect();
     state.store.lock().await.commit_l1_transition(
         session_id,
@@ -1247,6 +1341,7 @@ async fn execute_summary_inner(
         && cfg.title.tmux_multi_pane == TmuxMultiPaneStrategy::Merge
     {
         if let Some(ref wg) = session_rec.window_group_id {
+            state.reap_stale_sessions().await;
             let siblings = state.store.lock().await.list_sibling_panes(wg)?;
             if siblings.len() > 1 && llm.is_configured() {
                 let l1s: Vec<_> = siblings.into_iter().map(|s| s.l1).collect();
