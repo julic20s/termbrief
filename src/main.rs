@@ -177,11 +177,14 @@ enum Commands {
 
 #[derive(Subcommand, Debug)]
 enum AuthAction {
-    /// 绑定服务商 API Key（不带 --key 时打开交互式向导；已保存密钥单向锁定不可回看）
+    /// 绑定服务商 API Key（不带密钥参数时打开交互式向导；已保存密钥单向锁定不可回看）
     Login {
         /// 服务商 ID（如 deepseek / openai / anthropic / dashscope / openrouter，或自定义 ID）
         provider: Option<String>,
-        /// 直接传入 API Key（适合非交互脚本）
+        /// 从标准输入安全读取 API Key（推荐用于脚本或密码管理器管道，避免留在 Shell 历史记录中）
+        #[arg(long, conflicts_with = "key")]
+        key_stdin: bool,
+        /// 直接传入 API Key（注意：交互式 Shell 推荐使用 `tbrief auth` 向导或 `--key-stdin` 以防写入历史记录）
         #[arg(short, long)]
         key: Option<String>,
         /// 新增或覆盖自定义服务商的 Base URL（可选）
@@ -553,15 +556,32 @@ async fn handle_auth_cmd(paths: &AppPaths, action: Option<AuthAction>) -> Result
         None => tui::picker::run_auth_wizard(paths, None).await,
         Some(AuthAction::Login {
             provider,
+            key_stdin,
             key,
             base_url,
             api,
         }) => {
-            if key.is_none() && base_url.is_none() {
+            if !key_stdin && key.is_none() && base_url.is_none() {
                 return tui::picker::run_auth_wizard(paths, provider.as_deref()).await;
             }
             let Some(raw_prov) = provider else {
-                anyhow::bail!("使用 --key 或 --base-url 时需指定服务商 ID，例如 `tbrief auth login deepseek --key sk-...`");
+                anyhow::bail!(
+                    "使用 --key-stdin、--key 或 --base-url 时需指定服务商 ID，例如 `pass show llm/deepseek | tbrief auth login deepseek --key-stdin`"
+                );
+            };
+            let resolved_key = if key_stdin {
+                let mut stdin_buf = String::new();
+                io::stdin()
+                    .read_to_string(&mut stdin_buf)
+                    .context("从标准输入读取 API Key 失败")?;
+                let trimmed = stdin_buf.trim().to_owned();
+                stdin_buf.clear();
+                if trimmed.is_empty() {
+                    anyhow::bail!("标准输入中的 API Key 不能为空");
+                }
+                Some(trimmed)
+            } else {
+                key
             };
 
             let prov_id = raw_prov.trim().to_ascii_lowercase();
@@ -596,7 +616,7 @@ async fn handle_auth_cmd(paths: &AppPaths, action: Option<AuthAction>) -> Result
                 );
             };
 
-            if let Some(mut k) = key {
+            if let Some(mut k) = resolved_key {
                 let trimmed = k.trim();
                 if trimmed.is_empty() {
                     k.clear();

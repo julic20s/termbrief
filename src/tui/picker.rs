@@ -665,7 +665,7 @@ pub async fn run_auth_wizard(paths: &AppPaths, preselected_provider: Option<&str
     // SAFETY: `STDOUT_FILENO` is a valid descriptor; `isatty` has no preconditions.
     if unsafe { libc::isatty(libc::STDOUT_FILENO) } != 1 {
         anyhow::bail!(
-            "交互式授权向导需在终端 TTY 中运行；非交互环境请使用 `tbrief auth login <provider> --key <KEY>`。"
+            "交互式授权向导需在终端 TTY 中运行；非交互环境请使用 `tbrief auth login <provider> --key-stdin`。"
         );
     }
 

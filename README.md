@@ -54,15 +54,18 @@ VS Code 默认将终端标签页标题固定为进程名（`"${process}"`，即�
 
 ## 2. 极简模型接入与交互式配置中心
 
-参考 OpenCode 的极简体验，`termbrief` 将**服务商凭证**独立存储在 `~/.local/share/termbrief/auth.json`（`0600` 权限），切换服务商与模型不再互相覆盖，且支持环境变量零配置自动识别。
+参考 OpenCode 与 SillyTavern 的凭证安全实践，`termbrief` 将**服务商凭证**独立存储在 `~/.local/share/termbrief/auth.json`（原子 `0600` 权限，加载时自动校验收紧过宽权限）：密钥确认保存后**单向锁定、禁止二次查看**（仅支持输入新值覆盖或删除，列表与提示零明文字符回显），切换服务商与模型不再互相覆盖，且支持环境变量零配置自动识别。
 
 ### 2.1 两步接入模型（`tbrief auth` + `tbrief model`）
 
 内置支持 **DeepSeek / OpenAI / Anthropic (`/v1/messages` 原生协议) / 通义千问 (DashScope) / OpenRouter / SiliconFlow / Google Gemini / 智谱 GLM / Kimi / 火山豆包 / Groq / 本地 Ollama & LM Studio** 等主流服务商：
 
 ```bash
-# 方式 A：交互式向导一键绑定 API Key（或添加自定义网关）
+# 方式 A：交互式向导一键绑定 API Key（或添加自定义网关；保存后单向隐藏不可回看）
 tbrief auth          # 别名: tbrief connect
+
+# 脚本或密码管理器管道安全写入（避免明文留在 Shell 历史记录中）
+pass show llm/deepseek | tbrief auth login deepseek --key-stdin
 
 # 交互式模糊搜索切换模型（自动合并内置精选目录与在线 GET /models 动态列表）
 tbrief model         # 别名: tbrief models
@@ -86,7 +89,7 @@ small_model = ""                  # 留空自动跟随主模型
 name = "公司内网网关"
 api = "openai-compatible"         # "openai-compatible" (默认) | "anthropic"
 base_url = "https://llm.corp.example.com/v1"
-env = ["CORP_LLM_API_KEY"]        # 或运行 `tbrief auth login my-gateway --key ...` 存入 auth.json
+env = ["CORP_LLM_API_KEY"]        # 或运行 `tbrief auth` / `--key-stdin` 安全存入 auth.json
 models = ["qwen3-32b", "deepseek-v3"]
 ```
 
