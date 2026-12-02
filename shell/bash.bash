@@ -35,6 +35,7 @@ _tbrief_bash_ps0() {
   "$__TBRIEF_BIN" hook preexec \
     --session "$TERMBRIEF_SESSION_ID" \
     --shell "bash" \
+    --pid "$$" \
     --cwd "$PWD" \
     --cmd "$last_cmd" >/dev/null 2>&1
 }
@@ -57,6 +58,13 @@ _tbrief_bash_prompt_cmd() {
   fi
 }
 
+_tbrief_bash_exit() {
+  [[ -z "${__TBRIEF_EXITED:-}" ]] || return 0
+  __TBRIEF_EXITED=1
+  "$__TBRIEF_BIN" hook exit --session "$TERMBRIEF_SESSION_ID" >/dev/null 2>&1
+  rm -f "$__TBRIEF_CMD_MARKER_FILE"
+}
+
 PS0='${PS0:-}$(_tbrief_bash_ps0)'
 PROMPT_COMMAND="_tbrief_bash_prompt_cmd${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
-trap '"$__TBRIEF_BIN" hook exit --session "$TERMBRIEF_SESSION_ID" >/dev/null 2>&1; rm -f "$__TBRIEF_CMD_MARKER_FILE"' EXIT
+trap _tbrief_bash_exit EXIT HUP TERM

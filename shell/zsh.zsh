@@ -73,6 +73,7 @@ function _tbrief_preexec() {
   "$__TBRIEF_BIN" hook preexec \
     --session "$TERMBRIEF_SESSION_ID" \
     --shell "zsh" \
+    --pid "$$" \
     --cwd "$PWD" \
     --cmd "$raw_cmd" >/dev/null 2>&1
 }

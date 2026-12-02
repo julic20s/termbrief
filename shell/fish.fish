@@ -21,7 +21,7 @@ function tbr
 end
 
 function _tbrief_fish_preexec --on-event fish_preexec
-    $__TBRIEF_BIN hook preexec --session "$TERMBRIEF_SESSION_ID" --shell "fish" --cwd "$PWD" --cmd "$argv[1]" >/dev/null 2>&1
+    $__TBRIEF_BIN hook preexec --session "$TERMBRIEF_SESSION_ID" --shell "fish" --pid "$fish_pid" --cwd "$PWD" --cmd "$argv[1]" >/dev/null 2>&1
 end
 
 function _tbrief_fish_postexec --on-event fish_postexec
