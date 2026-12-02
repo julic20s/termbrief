@@ -50,7 +50,7 @@ impl CaptureMode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Config {
     pub capture: CaptureConfig,
@@ -60,20 +60,6 @@ pub struct Config {
     pub llm: LlmConfig,
     pub redaction: RedactionConfig,
     pub daemon: DaemonConfig,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            capture: CaptureConfig::default(),
-            title: TitleConfig::default(),
-            trigger: TriggerConfig::default(),
-            memory: MemoryConfig::default(),
-            llm: LlmConfig::default(),
-            redaction: RedactionConfig::default(),
-            daemon: DaemonConfig::default(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -435,6 +421,7 @@ impl AppPaths {
             .or_else(|| dirs::data_local_dir().map(|d| d.join("termbrief")))
             .unwrap_or_else(|| PathBuf::from("/tmp/termbrief-data"));
 
+        // SAFETY: `getuid(2)` is always safe to call and has no preconditions.
         let uid = unsafe { libc::getuid() };
         let runtime_dir = std::env::var_os("TERMBRIEF_RUNTIME_DIR")
             .map(PathBuf::from)
@@ -565,7 +552,7 @@ impl Config {
         let mut doc = base_text.parse::<DocumentMut>().unwrap_or_else(|_| {
             Self::default_commented_toml()
                 .parse::<DocumentMut>()
-                .unwrap()
+                .unwrap_or_else(|_| DocumentMut::new())
         });
 
         {
@@ -775,10 +762,10 @@ impl Config {
             }
             "capture.max_lines_per_cmd" => self.capture.max_lines_per_cmd = value.parse()?,
             "capture.poll_running_interval_secs" => {
-                self.capture.poll_running_interval_secs = value.parse()?
+                self.capture.poll_running_interval_secs = value.parse()?;
             }
             "capture.poll_max_interval_secs" => {
-                self.capture.poll_max_interval_secs = value.parse()?
+                self.capture.poll_max_interval_secs = value.parse()?;
             }
             "capture.skip_unchanged_poll" => self.capture.skip_unchanged_poll = value.parse()?,
             "title.enabled" => self.title.enabled = value.parse()?,
@@ -796,24 +783,24 @@ impl Config {
             "llm.language" => self.llm.language = value.to_string(),
             "redaction.enabled" => self.redaction.enabled = value.parse()?,
             "redaction.consistent_placeholders" => {
-                self.redaction.consistent_placeholders = value.parse()?
+                self.redaction.consistent_placeholders = value.parse()?;
             }
             "redaction.redact_api_keys" => self.redaction.redact_api_keys = value.parse()?,
             "redaction.redact_cli_secrets" => self.redaction.redact_cli_secrets = value.parse()?,
             "redaction.redact_env_values" => self.redaction.redact_env_values = value.parse()?,
             "redaction.redact_high_entropy" => {
-                self.redaction.redact_high_entropy = value.parse()?
+                self.redaction.redact_high_entropy = value.parse()?;
             }
             "redaction.redact_ips" => self.redaction.redact_ips = value.parse()?,
             "redaction.redact_private_ips_only" => {
-                self.redaction.redact_private_ips_only = value.parse()?
+                self.redaction.redact_private_ips_only = value.parse()?;
             }
             "redaction.redact_emails" => self.redaction.redact_emails = value.parse()?,
             "redaction.redact_home_dir" => self.redaction.redact_home_dir = value.parse()?,
             "redaction.entropy_min_len" => self.redaction.entropy_min_len = value.parse()?,
             "redaction.entropy_threshold" => self.redaction.entropy_threshold = value.parse()?,
             "redaction.ignore_leading_space" => {
-                self.redaction.ignore_leading_space = value.parse()?
+                self.redaction.ignore_leading_space = value.parse()?;
             }
             "daemon.idle_exit_secs" => self.daemon.idle_exit_secs = value.parse()?,
             "daemon.log_level" => {
@@ -952,10 +939,13 @@ max_log_size_mb = 10            # 单个日志文件轮转上限 (MB)，位置: 
 }
 
 fn ensure_table<'a>(doc: &'a mut DocumentMut, name: &str) -> &'a mut Table {
-    if !doc.contains_table(name) {
+    if !doc[name].is_table() {
         doc[name] = Item::Table(Table::new());
     }
-    doc[name].as_table_mut().expect("table item")
+    match &mut doc[name] {
+        Item::Table(t) => t,
+        _ => unreachable!("table item ensured above"),
+    }
 }
 
 /// Update a scalar/value entry in a TOML table while preserving any existing inline trailing comment.

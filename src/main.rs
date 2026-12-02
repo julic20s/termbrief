@@ -134,16 +134,16 @@ enum Commands {
         #[arg(long)]
         reload: bool,
     },
-    /// [内部高速通道] Shell 钩子事件上报
+    /// \[内部高速通道\] Shell 钩子事件上报
     #[command(hide = true)]
     Hook {
         #[command(subcommand)]
         event: HookEvent,
     },
-    /// [内部高速通道] 检查当前环境是否启用自动 PTY 包装
+    /// \[内部高速通道\] 检查当前环境是否启用自动 PTY 包装
     #[command(hide = true)]
     CheckAutoPty,
-    /// [内部高速通道] 输出指定会话的本地标题缓存文件路径
+    /// \[内部高速通道\] 输出指定会话的本地标题缓存文件路径
     #[command(hide = true)]
     TitleCachePath { session_id: String },
 }
@@ -209,11 +209,11 @@ fn main() -> Result<()> {
                     other
                 ),
             }
-            return Ok(());
+            Ok(())
         }
         Some(Commands::TitleCachePath { session_id }) => {
             println!("{}", cached_title_file(&paths, &session_id).display());
-            return Ok(());
+            Ok(())
         }
         Some(Commands::CheckAutoPty) => {
             let cfg = Config::load(&paths.config_file).unwrap_or_default();
@@ -231,7 +231,7 @@ fn main() -> Result<()> {
         }
         Some(Commands::Hook { event }) => {
             let _ = handle_hook_fast(&paths, event);
-            return Ok(());
+            Ok(())
         }
         Some(Commands::Redact { text }) => {
             let cfg = Config::load(&paths.config_file)?;
@@ -249,7 +249,7 @@ fn main() -> Result<()> {
             if !input.ends_with('\n') {
                 println!();
             }
-            return Ok(());
+            Ok(())
         }
         other => {
             let rt = tokio::runtime::Builder::new_multi_thread()
@@ -778,7 +778,7 @@ fn format_local_snapshot(
 }
 
 fn format_local_all_sessions(
-    sessions: &[crate::memory::SessionRecord],
+    sessions: &[memory::SessionRecord],
     missing_key: bool,
     cfg: &Config,
 ) -> String {

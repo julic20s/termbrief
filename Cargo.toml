@@ -2,6 +2,7 @@
 name = "termbrief"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.82"
 description = "Multi-terminal intelligent session summarizer and auto-title manager with incremental memory and customizable local redaction."
 license = "MIT"
 
@@ -26,7 +27,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "str
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-tokio = { version = "1.40", features = ["full"] }
+tokio = { version = "1.40", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "process", "signal", "macros"] }
 toml = "0.8"
 toml_edit = "0.22"
 tracing = "0.1"
@@ -36,3 +37,27 @@ vt100 = "0.15"
 
 [dev-dependencies]
 tempfile = "3.12"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+elided_lifetimes_in_paths = "warn"
+unused_qualifications = "warn"
+
+[lints.rustdoc]
+broken_intra_doc_links = "warn"
+invalid_html_tags = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "warn"
+unwrap_used = "warn"
+dbg_macro = "warn"
+todo = "warn"
+await_holding_lock = "warn"
+large_futures = "warn"
+inefficient_to_string = "warn"
+implicit_clone = "warn"
+manual_let_else = "warn"
+semicolon_if_nothing_returned = "warn"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"

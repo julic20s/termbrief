@@ -309,7 +309,7 @@ impl RedactorEngine {
             secrets.push(trimmed.to_string());
         }
 
-        secrets.sort_by(|a, b| b.len().cmp(&a.len()));
+        secrets.sort_by_key(|b| std::cmp::Reverse(b.len()));
         secrets.dedup();
 
         if secrets.is_empty() {
@@ -361,7 +361,7 @@ impl RedactorEngine {
         let mut text = input.to_string();
         for re in &self.allow_regexes {
             text = re
-                .replace_all(&text, |caps: &Captures| {
+                .replace_all(&text, |caps: &Captures<'_>| {
                     let idx = allow_saved.len();
                     allow_saved.push(caps[0].to_string());
                     format!("\x00TBALLOW{}\x00", idx)
@@ -373,7 +373,7 @@ impl RedactorEngine {
         for rule in &self.custom_rules {
             text = rule
                 .regex
-                .replace_all(&text, |caps: &Captures| {
+                .replace_all(&text, |caps: &Captures<'_>| {
                     vault.token_for(&rule.name, &caps[0])
                 })
                 .into_owned();
@@ -397,7 +397,7 @@ impl RedactorEngine {
         for rule in &self.api_key_rules {
             text = rule
                 .regex
-                .replace_all(&text, |caps: &Captures| {
+                .replace_all(&text, |caps: &Captures<'_>| {
                     vault.token_for(&rule.name, &caps[0])
                 })
                 .into_owned();
@@ -407,7 +407,7 @@ impl RedactorEngine {
         for rule in &self.cli_group_rules {
             text = rule
                 .regex
-                .replace_all(&text, |caps: &Captures| {
+                .replace_all(&text, |caps: &Captures<'_>| {
                     let prefix = &caps[1];
                     let secret = &caps[2];
                     if self.placeholder_guard_regex.is_match(secret) {
@@ -427,7 +427,7 @@ impl RedactorEngine {
         if self.cfg.redact_ips {
             text = self
                 .ip_regex
-                .replace_all(&text, |caps: &Captures| {
+                .replace_all(&text, |caps: &Captures<'_>| {
                     let ip_str = &caps[0];
                     if ip_str == "127.0.0.1" || ip_str == "0.0.0.0" {
                         return ip_str.to_string();
@@ -447,7 +447,9 @@ impl RedactorEngine {
         if self.cfg.redact_emails {
             text = self
                 .email_regex
-                .replace_all(&text, |caps: &Captures| vault.token_for("EMAIL", &caps[0]))
+                .replace_all(&text, |caps: &Captures<'_>| {
+                    vault.token_for("EMAIL", &caps[0])
+                })
                 .into_owned();
         }
 
@@ -476,8 +478,10 @@ impl RedactorEngine {
     fn redact_entropy_tokens(&self, text: &str, vault: &mut SessionVault) -> String {
         let bytes = text.as_bytes();
         self.entropy_candidate_regex
-            .replace_all(text, |caps: &Captures| {
-                let m = caps.get(0).unwrap();
+            .replace_all(text, |caps: &Captures<'_>| {
+                let Some(m) = caps.get(0) else {
+                    return String::new();
+                };
                 let token = m.as_str();
 
                 // Skip tokens adjacent to path slashes or placeholders `<...>`
@@ -560,8 +564,10 @@ mod tests {
 
     #[test]
     fn test_builtin_and_consistent_redaction() {
-        let mut cfg = RedactionConfig::default();
-        cfg.redact_ips = true;
+        let mut cfg = RedactionConfig {
+            redact_ips: true,
+            ..RedactionConfig::default()
+        };
         cfg.custom_rules.push(CustomRedactionRule {
             name: "CORP_ID".into(),
             pattern: r"EMP-\d{6}".into(),

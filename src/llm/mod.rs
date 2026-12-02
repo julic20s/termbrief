@@ -616,7 +616,9 @@ pub fn build_full_summary_payload(
 
 fn strip_think_blocks(raw: &str) -> String {
     static THINK_RE: OnceLock<Regex> = OnceLock::new();
-    let re = THINK_RE.get_or_init(|| Regex::new(r"(?s)<think>.*?</think>").unwrap());
+    let re = THINK_RE.get_or_init(|| {
+        Regex::new(r"(?s)<think>.*?</think>").expect("valid static THINK_RE regex")
+    });
     re.replace_all(raw, "").into_owned()
 }
 

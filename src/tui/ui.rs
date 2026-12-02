@@ -11,7 +11,7 @@ use ratatui::{
     Frame,
 };
 
-pub fn draw(f: &mut Frame, state: &TuiState) {
+pub fn draw(f: &mut Frame<'_>, state: &TuiState) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -74,7 +74,7 @@ pub fn draw(f: &mut Frame, state: &TuiState) {
     }
 }
 
-fn draw_header(f: &mut Frame, state: &TuiState, area: Rect) {
+fn draw_header(f: &mut Frame<'_>, state: &TuiState, area: Rect) {
     let dirty_span = if state.is_dirty() {
         Span::styled(
             " [未保存修改 *] ",
@@ -134,8 +134,8 @@ fn draw_header(f: &mut Frame, state: &TuiState, area: Rect) {
     f.render_widget(Paragraph::new(line).block(block), area);
 }
 
-fn draw_tabs(f: &mut Frame, state: &TuiState, area: Rect) {
-    let titles: Vec<Line> = ActiveTab::ALL
+fn draw_tabs(f: &mut Frame<'_>, state: &TuiState, area: Rect) {
+    let titles: Vec<Line<'_>> = ActiveTab::ALL
         .iter()
         .map(|t| Line::from(t.title()))
         .collect();
@@ -151,7 +151,7 @@ fn draw_tabs(f: &mut Frame, state: &TuiState, area: Rect) {
     f.render_widget(tabs, area);
 }
 
-fn draw_llm_tab(f: &mut Frame, state: &TuiState, area: Rect) {
+fn draw_llm_tab(f: &mut Frame<'_>, state: &TuiState, area: Rect) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
@@ -311,7 +311,7 @@ fn draw_llm_tab(f: &mut Frame, state: &TuiState, area: Rect) {
     );
 }
 
-fn draw_capture_tab(f: &mut Frame, state: &TuiState, area: Rect) {
+fn draw_capture_tab(f: &mut Frame<'_>, state: &TuiState, area: Rect) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
@@ -427,7 +427,7 @@ fn draw_capture_tab(f: &mut Frame, state: &TuiState, area: Rect) {
     );
 }
 
-fn draw_title_tab(f: &mut Frame, state: &TuiState, area: Rect) {
+fn draw_title_tab(f: &mut Frame<'_>, state: &TuiState, area: Rect) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
@@ -510,7 +510,7 @@ fn draw_title_tab(f: &mut Frame, state: &TuiState, area: Rect) {
     );
 }
 
-fn draw_redaction_tab(f: &mut Frame, state: &TuiState, area: Rect) {
+fn draw_redaction_tab(f: &mut Frame<'_>, state: &TuiState, area: Rect) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
@@ -564,7 +564,7 @@ fn draw_redaction_tab(f: &mut Frame, state: &TuiState, area: Rect) {
         .constraints([Constraint::Length(3), Constraint::Min(6)])
         .split(cols[1]);
 
-    let cat_spans: Vec<Span> = RedactionListKind::ALL
+    let cat_spans: Vec<Span<'_>> = RedactionListKind::ALL
         .iter()
         .flat_map(|&k| {
             let selected = k == state.redaction_list_kind;
@@ -594,7 +594,7 @@ fn draw_redaction_tab(f: &mut Frame, state: &TuiState, area: Rect) {
         right_chunks[0],
     );
 
-    let items: Vec<ListItem> = match state.redaction_list_kind {
+    let items: Vec<ListItem<'_>> = match state.redaction_list_kind {
         RedactionListKind::CustomRules => {
             if r.custom_rules.is_empty() {
                 vec![ListItem::new("  (暂无自定义正则规则 — 按 [a] 新增规则)")]
@@ -637,7 +637,7 @@ fn draw_redaction_tab(f: &mut Frame, state: &TuiState, area: Rect) {
     f.render_widget(List::new(items).block(list_block), right_chunks[1]);
 }
 
-fn draw_sandbox_tab(f: &mut Frame, state: &TuiState, area: Rect) {
+fn draw_sandbox_tab(f: &mut Frame<'_>, state: &TuiState, area: Rect) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
@@ -676,7 +676,7 @@ fn draw_sandbox_tab(f: &mut Frame, state: &TuiState, area: Rect) {
     );
 }
 
-fn draw_footer(f: &mut Frame, state: &TuiState, area: Rect) {
+fn draw_footer(f: &mut Frame<'_>, state: &TuiState, area: Rect) {
     let line = if let Some((ref msg, is_err)) = state.status_banner {
         Line::from(vec![
             Span::styled(
@@ -726,14 +726,14 @@ fn draw_footer(f: &mut Frame, state: &TuiState, area: Rect) {
 }
 
 fn render_kv_list(
-    f: &mut Frame,
+    f: &mut Frame<'_>,
     title: &str,
     rows: &[(&str, String)],
     selected_idx: usize,
     focused: bool,
     area: Rect,
 ) {
-    let items: Vec<ListItem> = rows
+    let items: Vec<ListItem<'_>> = rows
         .iter()
         .enumerate()
         .map(|(i, (label, val))| {
@@ -817,7 +817,7 @@ fn bool_badge(v: bool) -> String {
 }
 
 fn draw_text_modal(
-    f: &mut Frame,
+    f: &mut Frame<'_>,
     title: &str,
     buf: &str,
     cursor: usize,
@@ -878,7 +878,7 @@ fn draw_text_modal(
 }
 
 fn draw_custom_rule_modal(
-    f: &mut Frame,
+    f: &mut Frame<'_>,
     is_edit: bool,
     active_field: usize,
     name: &str,
@@ -956,7 +956,7 @@ fn draw_custom_rule_modal(
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn draw_confirm_quit_modal(f: &mut Frame) {
+fn draw_confirm_quit_modal(f: &mut Frame<'_>) {
     let area = centered_rect(58, 8, f.area());
     f.render_widget(Clear, area);
 

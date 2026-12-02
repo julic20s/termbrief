@@ -169,6 +169,8 @@ pub fn is_pid_alive(pid: u32) -> bool {
         }
     }
     #[cfg(unix)]
+    // SAFETY: Sending signal 0 via `kill(2)` performs an existence/permission check without
+    // delivering a signal to `pid`.
     unsafe {
         if libc::kill(pid as libc::pid_t, 0) == 0 {
             true
@@ -292,7 +294,10 @@ impl MemoryStore {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "upsert parameters map directly to sessions table columns"
+    )]
     pub fn upsert_session(
         &self,
         session_id: &str,
@@ -524,7 +529,10 @@ impl MemoryStore {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "insert parameters map directly to l0_events table columns"
+    )]
     pub fn insert_l0_event(
         &self,
         session_id: &str,
@@ -808,11 +816,11 @@ pub fn compact_command_output(raw: &str, cfg: &CaptureConfig) -> String {
 
     let ansi_re = ANSI_RE.get_or_init(|| {
         Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]")
-            .unwrap()
+            .expect("valid static ANSI_RE regex")
     });
     let diag_re = DIAG_RE.get_or_init(|| {
         Regex::new(r"(?i)\b(error|err!|panic|fatal|exception|traceback|failed|denied|timeout)\b")
-            .unwrap()
+            .expect("valid static DIAG_RE regex")
     });
 
     let stripped = ansi_re.replace_all(raw, "");

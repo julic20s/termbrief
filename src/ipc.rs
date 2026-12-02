@@ -76,7 +76,7 @@ pub enum IpcResponse {
         last_config_error: Option<String>,
     },
     Snapshot {
-        snapshot: Option<SessionSnapshot>,
+        snapshot: Option<Box<SessionSnapshot>>,
         live_screen: Option<String>,
     },
     Sessions {
@@ -164,6 +164,8 @@ pub fn spawn_daemon_detached(paths: &AppPaths) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        // SAFETY: The closure runs in the forked child right before `exec` and only invokes
+        // async-signal-safe `setsid(2)` to detach from the controlling terminal.
         unsafe {
             cmd.pre_exec(|| {
                 libc::setsid();

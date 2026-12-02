@@ -422,11 +422,10 @@ impl TuiState {
             TextTarget::ListSingleItem { kind, index } => {
                 if val.is_empty() {
                     Some("内容不能为空".into())
-                } else if kind == RedactionListKind::AllowPatterns && Regex::new(val).is_err() {
-                    Some(format!(
-                        "无效的正则表达式: {}",
-                        Regex::new(val).unwrap_err()
-                    ))
+                } else if let (RedactionListKind::AllowPatterns, Err(re_err)) =
+                    (kind, Regex::new(val))
+                {
+                    Some(format!("无效的正则表达式: {}", re_err))
                 } else if kind == RedactionListKind::IgnoredCommands
                     && globset::Glob::new(val).is_err()
                 {

@@ -608,16 +608,14 @@ async fn dispatch_request(state: Arc<DaemonRuntime>, req: IpcRequest) -> IpcResp
                 }
             }
 
+            info!(
+                "[{}] snapshot_queried | found={} live_screen_chars={}",
+                session_id,
+                snap.is_some(),
+                live_screen.as_ref().map(|s| s.len()).unwrap_or(0)
+            );
             IpcResponse::Snapshot {
-                snapshot: {
-                    info!(
-                        "[{}] snapshot_queried | found={} live_screen_chars={}",
-                        session_id,
-                        snap.is_some(),
-                        live_screen.as_ref().map(|s| s.len()).unwrap_or(0)
-                    );
-                    snap
-                },
+                snapshot: snap.map(Box::new),
                 live_screen,
             }
         }
@@ -633,7 +631,10 @@ async fn dispatch_request(state: Arc<DaemonRuntime>, req: IpcRequest) -> IpcResp
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "IPC Preexec payload fields are forwarded directly without intermediate allocation"
+)]
 async fn handle_preexec(
     state: Arc<DaemonRuntime>,
     session_id: String,
@@ -910,9 +911,9 @@ async fn handle_precmd(
             || (repo_changed && cfg.trigger.immediate_on_repo_change)
             || session_rec.l1.window_title.is_empty();
 
-        if live.pending_valid_cmds < cfg.trigger.min_commands && !immediate {
-            (live.debounce_gen, false, 0)
-        } else if is_trivial && !repo_changed && !session_rec.l1.window_title.is_empty() {
+        if (live.pending_valid_cmds < cfg.trigger.min_commands && !immediate)
+            || (is_trivial && !repo_changed && !session_rec.l1.window_title.is_empty())
+        {
             (live.debounce_gen, false, 0)
         } else {
             live.debounce_gen = live.debounce_gen.wrapping_add(1);

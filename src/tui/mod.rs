@@ -43,6 +43,7 @@ enum AsyncUiEvent {
 }
 
 pub async fn run_config_tui(paths: &AppPaths) -> Result<()> {
+    // SAFETY: `STDOUT_FILENO` is a valid standard descriptor; `isatty` has no preconditions.
     if unsafe { libc::isatty(libc::STDOUT_FILENO) } != 1 {
         anyhow::bail!("`tbrief config` TUI 需要在交互式终端 (TTY) 中运行；非交互环境请使用 `tbrief config show` 或 `tbrief config set <key> <val>`。");
     }
@@ -461,7 +462,9 @@ fn handle_capture_tab_key(app: &mut TuiState, key: KeyEvent) {
     const COUNT: usize = 15;
     match key.code {
         KeyCode::Down | KeyCode::Char('j') => app.capture_idx = (app.capture_idx + 1) % COUNT,
-        KeyCode::Up | KeyCode::Char('k') => app.capture_idx = (app.capture_idx + COUNT - 1) % COUNT,
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.capture_idx = (app.capture_idx + COUNT - 1) % COUNT;
+        }
         KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') | KeyCode::Enter => {
             let fwd = key.code != KeyCode::Left;
             match app.capture_idx {
@@ -492,11 +495,11 @@ fn handle_capture_tab_key(app: &mut TuiState, key: KeyEvent) {
                 6 => app.draft.trigger.immediate_on_error = !app.draft.trigger.immediate_on_error,
                 7 => {
                     app.draft.trigger.immediate_on_repo_change =
-                        !app.draft.trigger.immediate_on_repo_change
+                        !app.draft.trigger.immediate_on_repo_change;
                 }
                 8 => {
                     app.draft.trigger.skip_trivial_commands =
-                        !app.draft.trigger.skip_trivial_commands
+                        !app.draft.trigger.skip_trivial_commands;
                 }
                 9 => step_usize(&mut app.draft.memory.max_l0_events, 5, 10, 100, fwd),
                 10 => step_usize(&mut app.draft.memory.max_l2_episodes, 10, 10, 200, fwd),
@@ -585,10 +588,10 @@ fn handle_redaction_tab_key(app: &mut TuiState, key: KeyEvent) {
             const COUNT: usize = 13;
             match key.code {
                 KeyCode::Down | KeyCode::Char('j') => {
-                    app.redaction_switch_idx = (app.redaction_switch_idx + 1) % COUNT
+                    app.redaction_switch_idx = (app.redaction_switch_idx + 1) % COUNT;
                 }
                 KeyCode::Up | KeyCode::Char('k') => {
-                    app.redaction_switch_idx = (app.redaction_switch_idx + COUNT - 1) % COUNT
+                    app.redaction_switch_idx = (app.redaction_switch_idx + COUNT - 1) % COUNT;
                 }
                 KeyCode::Right if app.redaction_switch_idx < 11 => {
                     app.redaction_pane = RedactionPane::Lists;
