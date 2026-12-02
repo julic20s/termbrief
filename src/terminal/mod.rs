@@ -204,14 +204,7 @@ pub async fn capture_session_screen(
             let win_id = pane_id?;
             let match_arg = format!("id:{}", win_id);
             let out = Command::new("kitty")
-                .args([
-                    "@",
-                    "get-text",
-                    "--match",
-                    &match_arg,
-                    "--extent",
-                    "screen",
-                ])
+                .args(["@", "get-text", "--match", &match_arg, "--extent", "screen"])
                 .output()
                 .await
                 .ok()?;
@@ -270,10 +263,7 @@ fn sanitize_filename(id: &str) -> String {
 
 /// Extract newly produced lines between `before` screen snapshot and `after` screen snapshot.
 pub fn compute_screen_delta(before: Option<&str>, after: &str, cmd: &str) -> String {
-    let after_lines: Vec<&str> = after
-        .lines()
-        .map(|l| l.trim_end())
-        .collect();
+    let after_lines: Vec<&str> = after.lines().map(|l| l.trim_end()).collect();
 
     // Trim trailing empty lines
     let mut end_idx = after_lines.len();
@@ -356,11 +346,7 @@ pub fn compute_screen_delta(before: Option<&str>, after: &str, cmd: &str) -> Str
 }
 
 /// Sanitize and format terminal title respecting CJK character display width.
-pub fn format_window_title(
-    raw_title: &str,
-    status: SessionStatus,
-    cfg: &TitleConfig,
-) -> String {
+pub fn format_window_title(raw_title: &str, status: SessionStatus, cfg: &TitleConfig) -> String {
     // Strip control chars & escape sequences to prevent terminal escape injection
     let safe_core: String = raw_title
         .chars()
@@ -437,7 +423,15 @@ pub async fn apply_terminal_title(
         TerminalKind::Tmux => {
             if let Some(pane) = pane_id {
                 let _ = Command::new("tmux")
-                    .args(["set-option", "-p", "-q", "-t", pane, "@termbrief_title", formatted_title])
+                    .args([
+                        "set-option",
+                        "-p",
+                        "-q",
+                        "-t",
+                        pane,
+                        "@termbrief_title",
+                        formatted_title,
+                    ])
                     .status()
                     .await;
                 if matches!(cfg.tmux_target, TmuxTarget::Pane | TmuxTarget::Both) {
@@ -458,13 +452,7 @@ pub async fn apply_terminal_title(
         TerminalKind::WezTerm => {
             if let Some(pane) = pane_id {
                 let _ = Command::new("wezterm")
-                    .args([
-                        "cli",
-                        "set-tab-title",
-                        "--pane-id",
-                        pane,
-                        formatted_title,
-                    ])
+                    .args(["cli", "set-tab-title", "--pane-id", pane, formatted_title])
                     .status()
                     .await;
             }
@@ -473,13 +461,7 @@ pub async fn apply_terminal_title(
             if let Some(win_id) = pane_id {
                 let match_arg = format!("id:{}", win_id);
                 let _ = Command::new("kitty")
-                    .args([
-                        "@",
-                        "set-tab-title",
-                        "--match",
-                        &match_arg,
-                        formatted_title,
-                    ])
+                    .args(["@", "set-tab-title", "--match", &match_arg, formatted_title])
                     .status()
                     .await;
             }
@@ -545,7 +527,11 @@ mod tests {
             show_status_icon: true,
             ..TitleConfig::default()
         };
-        let t = format_window_title("排查数据库连接池泄漏超时问题", SessionStatus::Debugging, &cfg);
+        let t = format_window_title(
+            "排查数据库连接池泄漏超时问题",
+            SessionStatus::Debugging,
+            &cfg,
+        );
         assert!(t.ends_with('…'));
         assert!(t.contains("🔴"));
     }

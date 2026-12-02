@@ -325,7 +325,13 @@ impl TuiState {
         }
     }
 
-    pub fn open_text_modal(&mut self, title: &str, initial: &str, secret: bool, target: TextTarget) {
+    pub fn open_text_modal(
+        &mut self,
+        title: &str,
+        initial: &str,
+        secret: bool,
+        target: TextTarget,
+    ) {
         let cursor = initial.chars().count();
         self.modal = ModalState::EditText {
             title: title.to_string(),
@@ -340,9 +346,7 @@ impl TuiState {
 
     pub fn commit_text_modal(&mut self) -> bool {
         let ModalState::EditText {
-            ref buf,
-            target,
-            ..
+            ref buf, target, ..
         } = self.modal.clone()
         else {
             return false;
@@ -419,14 +423,19 @@ impl TuiState {
                 if val.is_empty() {
                     Some("内容不能为空".into())
                 } else if kind == RedactionListKind::AllowPatterns && Regex::new(val).is_err() {
-                    Some(format!("无效的正则表达式: {}", Regex::new(val).unwrap_err()))
+                    Some(format!(
+                        "无效的正则表达式: {}",
+                        Regex::new(val).unwrap_err()
+                    ))
                 } else if kind == RedactionListKind::IgnoredCommands
                     && globset::Glob::new(val).is_err()
                 {
                     Some("无效的通配符表达式".into())
                 } else {
                     let vec_ref = match kind {
-                        RedactionListKind::AllowPatterns => &mut self.draft.redaction.allow_patterns,
+                        RedactionListKind::AllowPatterns => {
+                            &mut self.draft.redaction.allow_patterns
+                        }
                         RedactionListKind::IgnoredCommands => {
                             &mut self.draft.redaction.ignored_commands
                         }

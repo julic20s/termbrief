@@ -103,7 +103,10 @@ impl DaemonRuntime {
         let _ = fs::remove_file(pty_screen_file(&self.paths, session_id));
         match self.store.lock().await.mark_session_exited(session_id) {
             Ok(true) => info!("[{}] session_exit | reason={}", session_id, reason),
-            Ok(false) => debug!("[{}] session_exit | already exited ({})", session_id, reason),
+            Ok(false) => debug!(
+                "[{}] session_exit | already exited ({})",
+                session_id, reason
+            ),
             Err(e) => warn!("[{}] failed to mark session exited: {}", session_id, e),
         }
     }
@@ -331,7 +334,10 @@ async fn wait_until_shutdown(state: &DaemonRuntime) {
 fn start_config_watcher(state: Arc<DaemonRuntime>) -> Option<RecommendedWatcher> {
     let config_dir = state.paths.config_file.parent()?.to_path_buf();
     if let Err(e) = fs::create_dir_all(&config_dir) {
-        warn!("Failed to create config dir for watching {:?}: {}", config_dir, e);
+        warn!(
+            "Failed to create config dir for watching {:?}: {}",
+            config_dir, e
+        );
         return None;
     }
     let target_name = state.paths.config_file.file_name()?.to_os_string();
@@ -531,7 +537,13 @@ async fn dispatch_request(state: Arc<DaemonRuntime>, req: IpcRequest) -> IpcResp
                 };
             }
             if let Some(pin_text) = title {
-                let rec = state.store.lock().await.get_session(&session_id).ok().flatten();
+                let rec = state
+                    .store
+                    .lock()
+                    .await
+                    .get_session(&session_id)
+                    .ok()
+                    .flatten();
                 if let Some(s) = rec {
                     let cfg = state.cfg.lock().await.title.clone();
                     let _ = apply_terminal_title(
@@ -581,16 +593,17 @@ async fn dispatch_request(state: Arc<DaemonRuntime>, req: IpcRequest) -> IpcResp
                 {
                     let compacted = compact_command_output(&raw_screen, &cfg.capture);
                     let mut sessions = state.sessions.lock().await;
-                    let live = sessions
-                        .entry(session_id.clone())
-                        .or_insert_with(|| LiveSessionState {
-                            vault: redactor.new_vault(),
-                            active_cmd: None,
-                            debounce_gen: 0,
-                            pending_valid_cmds: 0,
-                            llm_in_flight: false,
-                            last_git_root: None,
-                        });
+                    let live =
+                        sessions
+                            .entry(session_id.clone())
+                            .or_insert_with(|| LiveSessionState {
+                                vault: redactor.new_vault(),
+                                active_cmd: None,
+                                debounce_gen: 0,
+                                pending_valid_cmds: 0,
+                                llm_in_flight: false,
+                                last_git_root: None,
+                            });
                     live_screen = Some(redactor.redact(&compacted, &mut live.vault));
                 }
             }
@@ -802,7 +815,9 @@ async fn handle_precmd(
 
     let active_opt = {
         let mut sessions = state.sessions.lock().await;
-        sessions.get_mut(&session_id).and_then(|s| s.active_cmd.take())
+        sessions
+            .get_mut(&session_id)
+            .and_then(|s| s.active_cmd.take())
     };
 
     let mut repo_changed = false;
@@ -837,11 +852,12 @@ async fn handle_precmd(
         };
         captured_chars = safe_output.len();
 
-        state
-            .store
-            .lock()
-            .await
-            .finish_l0_event(active.event_id, exit_code, duration_ms, &safe_output)?;
+        state.store.lock().await.finish_l0_event(
+            active.event_id,
+            exit_code,
+            duration_ms,
+            &safe_output,
+        )?;
 
         let base_cmd = extract_base_command(&active.raw_cmd);
         cfg.trigger.skip_trivial_commands
@@ -928,7 +944,10 @@ async fn handle_precmd(
                     warn!("Incremental summary job failed: {}", e);
                 }
             } else {
-                debug!("[{}] debounce_superseded (newer command arrived)", session_id);
+                debug!(
+                    "[{}] debounce_superseded (newer command arrived)",
+                    session_id
+                );
             }
         });
     } else {
@@ -1053,7 +1072,11 @@ async fn refresh_active_command_output(state: &DaemonRuntime, session_id: &str) 
                 compacted
             }
         };
-        let _ = state.store.lock().await.update_l0_output(event_id, &safe_out);
+        let _ = state
+            .store
+            .lock()
+            .await
+            .update_l0_output(event_id, &safe_out);
     }
 }
 
@@ -1123,8 +1146,7 @@ async fn poll_long_running_commands(state: Arc<DaemonRuntime>) {
         )
         .await
         {
-            let delta =
-                compute_screen_delta(cand.before_screen.as_deref(), &screen, &cand.raw_cmd);
+            let delta = compute_screen_delta(cand.before_screen.as_deref(), &screen, &cand.raw_cmd);
             let compacted = compact_command_output(&delta, &cfg.capture);
             let redactor = state.redactor.lock().await.clone();
             let mut sessions = state.sessions.lock().await;
@@ -1197,11 +1219,7 @@ async fn run_incremental_summary_job(
     result
 }
 
-async fn execute_summary_inner(
-    state: &DaemonRuntime,
-    session_id: &str,
-    force: bool,
-) -> Result<()> {
+async fn execute_summary_inner(state: &DaemonRuntime, session_id: &str, force: bool) -> Result<()> {
     let (session_rec, l0_events) = {
         let store = state.store.lock().await;
         let Some(rec) = store.get_session(session_id)? else {
@@ -1474,4 +1492,3 @@ mod tests {
         assert_eq!(compute_poll_interval_secs(30, 10, 2), 30);
     }
 }
-

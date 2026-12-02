@@ -25,8 +25,7 @@ struct TerminalRestoreGuard;
 impl TerminalRestoreGuard {
     fn enter() -> Result<Self> {
         enable_raw_mode().context("Failed to enable terminal raw mode")?;
-        execute!(io::stdout(), EnterAlternateScreen)
-            .context("Failed to enter alternate screen")?;
+        execute!(io::stdout(), EnterAlternateScreen).context("Failed to enter alternate screen")?;
         Ok(Self)
     }
 }
@@ -169,10 +168,7 @@ async fn save_and_sync(app: &mut TuiState, paths: &AppPaths) -> bool {
             }
         }
     } else {
-        app.status_banner = Some((
-            format!("配置已保存至 {}", app.config_path.display()),
-            false,
-        ));
+        app.status_banner = Some((format!("配置已保存至 {}", app.config_path.display()), false));
     }
     true
 }
@@ -279,7 +275,10 @@ async fn handle_modal_key(app: &mut TuiState, paths: &AppPaths, key: KeyEvent) {
             error,
             ..
         } => {
-            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('r') && *secret {
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                && key.code == KeyCode::Char('r')
+                && *secret
+            {
                 *reveal_secret = !*reveal_secret;
                 return;
             }
@@ -352,11 +351,7 @@ async fn handle_modal_key(app: &mut TuiState, paths: &AppPaths, key: KeyEvent) {
     }
 }
 
-fn handle_llm_tab_key(
-    app: &mut TuiState,
-    tx: &mpsc::UnboundedSender<AsyncUiEvent>,
-    key: KeyEvent,
-) {
+fn handle_llm_tab_key(app: &mut TuiState, tx: &mpsc::UnboundedSender<AsyncUiEvent>, key: KeyEvent) {
     const COUNT: usize = 10;
     match key.code {
         KeyCode::Down | KeyCode::Char('j') => app.llm_idx = (app.llm_idx + 1) % COUNT,
@@ -367,10 +362,7 @@ fn handle_llm_tab_key(
             let tx_clone = tx.clone();
             tokio::spawn(async move {
                 let res = match LlmClient::new(draft_llm) {
-                    Ok(client) => client
-                        .probe_connection()
-                        .await
-                        .map_err(|e| e.to_string()),
+                    Ok(client) => client.probe_connection().await.map_err(|e| e.to_string()),
                     Err(e) => Err(e.to_string()),
                 };
                 let _ = tx_clone.send(AsyncUiEvent::ProbeDone(res));
@@ -390,9 +382,10 @@ fn handle_llm_tab_key(
                 }
                 8 => {
                     let delta = if forward { 0.1 } else { -0.1 };
-                    app.draft.llm.temperature =
-                        ((app.draft.llm.temperature + delta) * 10.0).round().clamp(0.0, 20.0)
-                            / 10.0;
+                    app.draft.llm.temperature = ((app.draft.llm.temperature + delta) * 10.0)
+                        .round()
+                        .clamp(0.0, 20.0)
+                        / 10.0;
                 }
                 9 => {
                     if forward {
@@ -426,7 +419,12 @@ fn handle_llm_tab_key(
             }
             4 => {
                 let cur = app.draft.llm.title_model.clone();
-                app.open_text_modal("标题模型 (title_model)", &cur, false, TextTarget::TitleModel);
+                app.open_text_modal(
+                    "标题模型 (title_model)",
+                    &cur,
+                    false,
+                    TextTarget::TitleModel,
+                );
             }
             5 => {
                 let cur = app.draft.llm.summary_model.clone();
@@ -463,9 +461,7 @@ fn handle_capture_tab_key(app: &mut TuiState, key: KeyEvent) {
     const COUNT: usize = 15;
     match key.code {
         KeyCode::Down | KeyCode::Char('j') => app.capture_idx = (app.capture_idx + 1) % COUNT,
-        KeyCode::Up | KeyCode::Char('k') => {
-            app.capture_idx = (app.capture_idx + COUNT - 1) % COUNT
-        }
+        KeyCode::Up | KeyCode::Char('k') => app.capture_idx = (app.capture_idx + COUNT - 1) % COUNT,
         KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') | KeyCode::Enter => {
             let fwd = key.code != KeyCode::Left;
             match app.capture_idx {
@@ -498,8 +494,10 @@ fn handle_capture_tab_key(app: &mut TuiState, key: KeyEvent) {
                     app.draft.trigger.immediate_on_repo_change =
                         !app.draft.trigger.immediate_on_repo_change
                 }
-                8 => app.draft.trigger.skip_trivial_commands =
-                    !app.draft.trigger.skip_trivial_commands,
+                8 => {
+                    app.draft.trigger.skip_trivial_commands =
+                        !app.draft.trigger.skip_trivial_commands
+                }
                 9 => step_usize(&mut app.draft.memory.max_l0_events, 5, 10, 100, fwd),
                 10 => step_usize(&mut app.draft.memory.max_l2_episodes, 10, 10, 200, fwd),
                 11 => step_u64(&mut app.draft.memory.retention_days, 1, 0, 365, fwd),
@@ -545,7 +543,12 @@ fn handle_title_tab_key(app: &mut TuiState, key: KeyEvent) {
             2 => step_usize(&mut app.draft.title.max_width, 2, 10, 80, true),
             3 => {
                 let cur = app.draft.title.template.clone();
-                app.open_text_modal("标题模板 (template)", &cur, false, TextTarget::TitleTemplate);
+                app.open_text_modal(
+                    "标题模板 (template)",
+                    &cur,
+                    false,
+                    TextTarget::TitleTemplate,
+                );
             }
             4 => app.draft.title.tmux_target = app.draft.title.tmux_target.next(),
             5 => app.draft.title.tmux_multi_pane = app.draft.title.tmux_multi_pane.toggle(),
@@ -618,9 +621,10 @@ fn handle_redaction_tab_key(app: &mut TuiState, key: KeyEvent) {
                                 );
                             } else {
                                 let delta = if fwd { 0.1 } else { -0.1 };
-                                r.entropy_threshold =
-                                    ((r.entropy_threshold + delta) * 10.0).round().clamp(20.0, 65.0)
-                                        / 10.0;
+                                r.entropy_threshold = ((r.entropy_threshold + delta) * 10.0)
+                                    .round()
+                                    .clamp(20.0, 65.0)
+                                    / 10.0;
                             }
                         }
                         _ => {}

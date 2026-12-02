@@ -50,7 +50,9 @@ impl SessionVault {
     }
 
     pub fn token_for(&mut self, category: &str, raw_value: &str) -> String {
-        let cat = category.trim_matches(|c| c == '<' || c == '>').to_uppercase();
+        let cat = category
+            .trim_matches(|c| c == '<' || c == '>')
+            .to_uppercase();
         if !self.consistent {
             return format!("<{}>", cat);
         }
@@ -239,8 +241,7 @@ impl RedactorEngine {
             Regex::new(r"\b(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}\b")?;
         let email_regex = Regex::new(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")?;
         let min_len = cfg.entropy_min_len.max(12);
-        let entropy_candidate_regex =
-            Regex::new(&format!(r"[A-Za-z0-9+/=_-]{{{},}}", min_len))?;
+        let entropy_candidate_regex = Regex::new(&format!(r"[A-Za-z0-9+/=_-]{{{},}}", min_len))?;
         let placeholder_guard_regex = Regex::new(r"<[A-Z0-9_]+>")?;
 
         Ok(Self {
@@ -267,10 +268,7 @@ impl RedactorEngine {
                 .case_insensitive(true)
                 .build()
                 .with_context(|| {
-                    format!(
-                        "Invalid glob in redaction.sensitive_env_patterns: {}",
-                        pat
-                    )
+                    format!("Invalid glob in redaction.sensitive_env_patterns: {}", pat)
                 })?;
             env_glob_builder.add(glob);
         }
@@ -281,8 +279,17 @@ impl RedactorEngine {
             let k_upper = k.to_ascii_uppercase();
             if matches!(
                 k_upper.as_str(),
-                "PATH" | "HOME" | "USER" | "LOGNAME" | "SHELL" | "TERM" | "PWD" | "OLDPWD"
-                    | "SSH_AUTH_SOCK" | "XDG_SESSION_TYPE" | "DBUS_SESSION_BUS_ADDRESS"
+                "PATH"
+                    | "HOME"
+                    | "USER"
+                    | "LOGNAME"
+                    | "SHELL"
+                    | "TERM"
+                    | "PWD"
+                    | "OLDPWD"
+                    | "SSH_AUTH_SOCK"
+                    | "XDG_SESSION_TYPE"
+                    | "DBUS_SESSION_BUS_ADDRESS"
             ) {
                 continue;
             }
@@ -324,8 +331,7 @@ impl RedactorEngine {
         if !self.cfg.enabled {
             return CommandPolicy::Allow;
         }
-        if self.cfg.ignore_leading_space
-            && (raw_cmd.starts_with(' ') || raw_cmd.starts_with('\t'))
+        if self.cfg.ignore_leading_space && (raw_cmd.starts_with(' ') || raw_cmd.starts_with('\t'))
         {
             return CommandPolicy::SkipSessionEvent;
         }

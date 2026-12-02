@@ -160,7 +160,10 @@ fn draw_llm_tab(f: &mut Frame, state: &TuiState, area: Rect) {
     let masked_key = if state.draft.llm.api_key.is_empty() {
         "(留空，推荐读取环境变量)".to_string()
     } else {
-        format!("•••••••• ({} chars)", state.draft.llm.api_key.chars().count())
+        format!(
+            "•••••••• ({} chars)",
+            state.draft.llm.api_key.chars().count()
+        )
     };
     let summary_model_disp = if state.draft.llm.summary_model.trim().is_empty() {
         format!("(复用 {})", state.draft.llm.title_model)
@@ -169,7 +172,10 @@ fn draw_llm_tab(f: &mut Frame, state: &TuiState, area: Rect) {
     };
 
     let rows = vec![
-        ("服务商快速预设", format!("◀ {} ▶", state.current_preset().label())),
+        (
+            "服务商快速预设",
+            format!("◀ {} ▶", state.current_preset().label()),
+        ),
         ("接口地址 (base_url)", state.draft.llm.base_url.clone()),
         (
             "密钥环境变量 (api_key_env)",
@@ -180,15 +186,27 @@ fn draw_llm_tab(f: &mut Frame, state: &TuiState, area: Rect) {
             },
         ),
         ("直填密钥 (api_key)", masked_key),
-        ("标题模型 (title_model)", state.draft.llm.title_model.clone()),
+        (
+            "标题模型 (title_model)",
+            state.draft.llm.title_model.clone(),
+        ),
         ("总结模型 (summary_model)", summary_model_disp),
         (
             "标题接口关闭思考模式",
             bool_badge(state.draft.llm.disable_title_thinking),
         ),
-        ("输出语言 (language)", format!("◀ {} ▶", state.draft.llm.language)),
-        ("采样温度 (temperature)", format!("{:.2}", state.draft.llm.temperature)),
-        ("请求超时 (timeout_secs)", format!("{} 秒", state.draft.llm.timeout_secs)),
+        (
+            "输出语言 (language)",
+            format!("◀ {} ▶", state.draft.llm.language),
+        ),
+        (
+            "采样温度 (temperature)",
+            format!("{:.2}", state.draft.llm.temperature),
+        ),
+        (
+            "请求超时 (timeout_secs)",
+            format!("{} 秒", state.draft.llm.timeout_secs),
+        ),
     ];
 
     render_kv_list(f, " 模型与接口设置 ", &rows, state.llm_idx, true, cols[0]);
@@ -221,7 +239,11 @@ fn draw_llm_tab(f: &mut Frame, state: &TuiState, area: Rect) {
         Line::from(Span::styled(
             format!(
                 "⚠ 当前环境尚未检测到 ${} (可在 .zshrc 中 export 或直填密钥)",
-                if env_name.is_empty() { "API_KEY" } else { env_name }
+                if env_name.is_empty() {
+                    "API_KEY"
+                } else {
+                    env_name
+                }
             ),
             Style::default().fg(Color::Yellow),
         ))
@@ -385,7 +407,9 @@ fn draw_capture_tab(f: &mut Frame, state: &TuiState, area: Rect) {
     let right_lines = vec![
         Line::from(Span::styled(
             "当前采集模式详解",
-            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
         Line::from(mode_desc),
@@ -410,7 +434,10 @@ fn draw_title_tab(f: &mut Frame, state: &TuiState, area: Rect) {
         .split(area);
 
     let rows = vec![
-        ("启用自动修改窗口标题", bool_badge(state.draft.title.enabled)),
+        (
+            "启用自动修改窗口标题",
+            bool_badge(state.draft.title.enabled),
+        ),
         (
             "显示状态图标 (show_status_icon)",
             bool_badge(state.draft.title.show_status_icon),
@@ -419,7 +446,10 @@ fn draw_title_tab(f: &mut Frame, state: &TuiState, area: Rect) {
             "最大显示宽度 (中文占2宽)",
             format!("{} 列", state.draft.title.max_width),
         ),
-        ("标题格式模板 (template)", state.draft.title.template.clone()),
+        (
+            "标题格式模板 (template)",
+            state.draft.title.template.clone(),
+        ),
         (
             "tmux 标题同步目标",
             format!("◀ {} ▶", state.draft.title.tmux_target.as_str()),
@@ -442,7 +472,9 @@ fn draw_title_tab(f: &mut Frame, state: &TuiState, area: Rect) {
     let mut preview_lines = vec![
         Line::from(Span::styled(
             "实时终端 Tab 标题渲染预览",
-            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
     ];
@@ -491,8 +523,14 @@ fn draw_redaction_tab(f: &mut Frame, state: &TuiState, area: Rect) {
             "一致性占位符 (<IP_1>, <SECRET_1>)",
             bool_badge(r.consistent_placeholders),
         ),
-        ("拦截已知云/AI API Keys & 私钥", bool_badge(r.redact_api_keys)),
-        ("拦截命令行密码参数/Bearer/连接串", bool_badge(r.redact_cli_secrets)),
+        (
+            "拦截已知云/AI API Keys & 私钥",
+            bool_badge(r.redact_api_keys),
+        ),
+        (
+            "拦截命令行密码参数/Bearer/连接串",
+            bool_badge(r.redact_cli_secrets),
+        ),
         ("内存匹配敏感环境变量值", bool_badge(r.redact_env_values)),
         ("高信息熵随机密钥检测", bool_badge(r.redact_high_entropy)),
         ("脱敏 IPv4 地址", bool_badge(r.redact_ips)),
@@ -533,15 +571,16 @@ fn draw_redaction_tab(f: &mut Frame, state: &TuiState, area: Rect) {
             let st = if selected {
                 Style::default()
                     .fg(Color::Black)
-                    .bg(if right_focused { Color::Cyan } else { Color::Gray })
+                    .bg(if right_focused {
+                        Color::Cyan
+                    } else {
+                        Color::Gray
+                    })
                     .add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(Color::Gray)
             };
-            vec![
-                Span::styled(format!(" {} ", k.label()), st),
-                Span::raw(" "),
-            ]
+            vec![Span::styled(format!(" {} ", k.label()), st), Span::raw(" ")]
         })
         .collect();
 
@@ -601,10 +640,7 @@ fn draw_redaction_tab(f: &mut Frame, state: &TuiState, area: Rect) {
 fn draw_sandbox_tab(f: &mut Frame, state: &TuiState, area: Rect) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Percentage(45),
-            Constraint::Percentage(55),
-        ])
+        .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
         .split(area);
 
     let input_block = Block::default()
@@ -657,7 +693,10 @@ fn draw_footer(f: &mut Frame, state: &TuiState, area: Rect) {
         ])
     } else if let Some(ref daemon_err) = state.daemon.last_config_error {
         Line::from(Span::styled(
-            format!(" ⚠ tbriefd 最近一次自动热加载报错 (已回退旧配置): {}", daemon_err),
+            format!(
+                " ⚠ tbriefd 最近一次自动热加载报错 (已回退旧配置): {}",
+                daemon_err
+            ),
             Style::default().fg(Color::Red),
         ))
     } else {
@@ -668,7 +707,12 @@ fn draw_footer(f: &mut Frame, state: &TuiState, area: Rect) {
             Span::raw("移动  "),
             Span::styled("[Space/←→/Enter] ", Style::default().fg(Color::Cyan)),
             Span::raw("切换/编辑  "),
-            Span::styled("[Ctrl+S] ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "[Ctrl+S] ",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::raw("保存并热同步  "),
             Span::styled("[q] ", Style::default().fg(Color::Yellow)),
             Span::raw("退出"),
@@ -803,10 +847,7 @@ fn draw_text_modal(
         Line::from(vec![
             Span::raw("  "),
             Span::styled(before, Style::default().fg(Color::White)),
-            Span::styled(
-                cur_ch,
-                Style::default().fg(Color::Black).bg(Color::Cyan),
-            ),
+            Span::styled(cur_ch, Style::default().fg(Color::Black).bg(Color::Cyan)),
             Span::styled(after, Style::default().fg(Color::White)),
         ]),
         Line::from(""),
@@ -929,9 +970,17 @@ fn draw_confirm_quit_modal(f: &mut Frame) {
         )),
         Line::from(""),
         Line::from(vec![
-            Span::styled("  [Y / Enter] ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "  [Y / Enter] ",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::raw("保存并退出   "),
-            Span::styled("[N] ", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "[N] ",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ),
             Span::raw("放弃修改退出   "),
             Span::styled("[Esc] ", Style::default().fg(Color::Cyan)),
             Span::raw("取消"),

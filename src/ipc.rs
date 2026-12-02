@@ -172,7 +172,9 @@ pub fn spawn_daemon_detached(paths: &AppPaths) -> Result<()> {
         }
     }
 
-    let _child = cmd.spawn().context("Failed to spawn background tbriefd daemon")?;
+    let _child = cmd
+        .spawn()
+        .context("Failed to spawn background tbriefd daemon")?;
     Ok(())
 }
 

@@ -418,23 +418,13 @@ async fn run_async_cli(paths: AppPaths, command: Option<Commands>) -> Result<()>
                 true,
             )
             .await?;
-            let _ = send_request(
-                &paths,
-                &IpcRequest::RefreshTitle { session_id: sid },
-                true,
-            )
-            .await;
+            let _ = send_request(&paths, &IpcRequest::RefreshTitle { session_id: sid }, true).await;
             println!("已解除标题锁定，恢复智能标题更新。");
             Ok(())
         }
         Commands::Refresh => {
             let sid = require_session_id(None)?;
-            send_request(
-                &paths,
-                &IpcRequest::RefreshTitle { session_id: sid },
-                true,
-            )
-            .await?;
+            send_request(&paths, &IpcRequest::RefreshTitle { session_id: sid }, true).await?;
             println!("已触发后台刷新当前窗口标题。");
             Ok(())
         }
@@ -468,19 +458,18 @@ async fn run_async_cli(paths: AppPaths, command: Option<Commands>) -> Result<()>
         }
         Commands::Inspect { session } => {
             let sid = require_session_id(session)?;
-            let resp = send_request(
-                &paths,
-                &IpcRequest::GetSnapshot { session_id: sid },
-                true,
-            )
-            .await?;
+            let resp =
+                send_request(&paths, &IpcRequest::GetSnapshot { session_id: sid }, true).await?;
             if let IpcResponse::Snapshot {
                 snapshot: Some(snap),
                 live_screen,
             } = resp
             {
                 if let Some(ref last) = snap.session.last_payload {
-                    println!("=== 最近一次发送给 LLM 的增量记忆 Payload (已本地脱敏) ===\n{}", last);
+                    println!(
+                        "=== 最近一次发送给 LLM 的增量记忆 Payload (已本地脱敏) ===\n{}",
+                        last
+                    );
                 } else {
                     let preview =
                         llm::build_full_summary_payload(&snap, live_screen.as_deref(), None);
@@ -515,8 +504,7 @@ async fn handle_config_cmd(paths: &AppPaths, action: ConfigAction) -> Result<()>
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ =
-                    fs::set_permissions(&paths.config_file, fs::Permissions::from_mode(0o600));
+                let _ = fs::set_permissions(&paths.config_file, fs::Permissions::from_mode(0o600));
             }
             println!("已初始化配置文件: {}", paths.config_file.display());
             Ok(())
@@ -700,7 +688,8 @@ async fn handle_sum_cmd(
     };
 
     if force_local || !llm.is_configured() {
-        let rendered = format_local_snapshot(&snap, live_screen.as_deref(), !llm.is_configured(), &cfg);
+        let rendered =
+            format_local_snapshot(&snap, live_screen.as_deref(), !llm.is_configured(), &cfg);
         print!("{}", rendered);
         if let Some(p) = export_path {
             fs::write(&p, &rendered)?;
@@ -711,15 +700,10 @@ async fn handle_sum_cmd(
 
     let mut stdout = io::stdout();
     let (full, _) = llm
-        .stream_window_summary(
-            &snap,
-            live_screen.as_deref(),
-            ask.as_deref(),
-            |chunk| {
-                let _ = stdout.write_all(chunk.as_bytes());
-                let _ = stdout.flush();
-            },
-        )
+        .stream_window_summary(&snap, live_screen.as_deref(), ask.as_deref(), |chunk| {
+            let _ = stdout.write_all(chunk.as_bytes());
+            let _ = stdout.flush();
+        })
         .await?;
     println!();
 
@@ -748,7 +732,10 @@ fn format_local_snapshot(
         }
     ));
     if !snap.session.l1.current_goal.is_empty() {
-        out.push_str(&format!("- **当前目标**: {}\n", snap.session.l1.current_goal));
+        out.push_str(&format!(
+            "- **当前目标**: {}\n",
+            snap.session.l1.current_goal
+        ));
     }
     out.push_str(&format!("- **工作目录**: `{}`\n", snap.session.cwd));
     if !snap.session.l1.open_errors.is_empty() {
@@ -869,7 +856,10 @@ async fn handle_logs_cmd(
 
     if clear {
         if paths.log_file.exists() {
-            OpenOptions::new().write(true).truncate(true).open(&paths.log_file)?;
+            OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&paths.log_file)?;
         }
         let backup = paths.log_file.with_extension("log.1");
         let _ = fs::remove_file(backup);
@@ -892,7 +882,10 @@ async fn handle_logs_cmd(
             return Ok(());
         }
         paths.ensure_dirs()?;
-        let _ = OpenOptions::new().create(true).append(true).open(&paths.log_file);
+        let _ = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&paths.log_file);
     }
 
     let content = fs::read_to_string(&paths.log_file).unwrap_or_default();

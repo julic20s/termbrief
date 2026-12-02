@@ -75,7 +75,11 @@ fn query_winsize(fd: libc::c_int) -> libc::winsize {
 
 /// Run an interactive shell inside a transparent VT100 PTY proxy so stdout/stderr
 /// can be captured cleanly in bare terminals without breaking colors, TUI apps, or ZLE.
-pub fn run_pty_wrapper(paths: &AppPaths, cfg: &Config, shell_override: Option<&str>) -> Result<i32> {
+pub fn run_pty_wrapper(
+    paths: &AppPaths,
+    cfg: &Config,
+    shell_override: Option<&str>,
+) -> Result<i32> {
     paths.ensure_dirs()?;
     let pty_dir = paths.runtime_dir.join("pty");
     fs::create_dir_all(&pty_dir)?;
@@ -251,9 +255,7 @@ pub fn run_pty_wrapper(paths: &AppPaths, cfg: &Config, shell_override: Option<&s
             };
             if n > 0 {
                 let _ = master_file.write_all(&stdin_buf[..n as usize]);
-            } else if n == 0
-                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EIO)
-            {
+            } else if n == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EIO) {
                 outer_disconnected = true;
                 unsafe {
                     let _ = libc::kill(-pid, libc::SIGHUP);

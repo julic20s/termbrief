@@ -98,7 +98,10 @@ impl LlmClient {
     }
 
     fn endpoint(&self) -> String {
-        format!("{}/chat/completions", self.cfg.base_url.trim_end_matches('/'))
+        format!(
+            "{}/chat/completions",
+            self.cfg.base_url.trim_end_matches('/')
+        )
     }
 
     fn auth_header(&self) -> Option<HeaderValue> {
@@ -169,7 +172,14 @@ impl LlmClient {
         let items: Vec<String> = panes
             .iter()
             .filter(|p| !p.window_title.is_empty() || !p.current_goal.is_empty())
-            .map(|p| format!("- [{}] {} ({})", p.status.as_str(), p.window_title, p.current_goal))
+            .map(|p| {
+                format!(
+                    "- [{}] {} ({})",
+                    p.status.as_str(),
+                    p.window_title,
+                    p.current_goal
+                )
+            })
             .collect();
         if items.is_empty() {
             return Ok(String::new());
@@ -249,7 +259,12 @@ impl LlmClient {
         ];
 
         let full_text = self
-            .chat_stream(self.cfg.effective_summary_model(), &messages, 1200, &mut on_chunk)
+            .chat_stream(
+                self.cfg.effective_summary_model(),
+                &messages,
+                1200,
+                &mut on_chunk,
+            )
             .await?;
         Ok((full_text, user_payload))
     }
@@ -292,8 +307,13 @@ impl LlmClient {
                 content: user_payload,
             },
         ];
-        self.chat_stream(self.cfg.effective_summary_model(), &messages, 1000, &mut on_chunk)
-            .await
+        self.chat_stream(
+            self.cfg.effective_summary_model(),
+            &messages,
+            1000,
+            &mut on_chunk,
+        )
+        .await
     }
 
     /// Determine provider-specific non-thinking parameter for lightweight title / L1 JSON requests.
@@ -510,11 +530,7 @@ pub fn build_incremental_user_payload(
 
     for (idx, ev) in l0_events.iter().enumerate() {
         let status_str = match ev.exit_code {
-            Some(code) => format!(
-                "exit={} ({}ms)",
-                code,
-                ev.duration_ms.unwrap_or(0)
-            ),
+            Some(code) => format!("exit={} ({}ms)", code, ev.duration_ms.unwrap_or(0)),
             None => "RUNNING (仍在执行中)".to_string(),
         };
         let branch_str = ev
@@ -571,7 +587,10 @@ pub fn build_full_summary_payload(
                 .exit_code
                 .map(|c| format!("exit={}", c))
                 .unwrap_or_else(|| "RUNNING".into());
-            out.push_str(&format!("[cwd={}] ({}) $ {}\n", ev.cwd, code_str, ev.command));
+            out.push_str(&format!(
+                "[cwd={}] ({}) $ {}\n",
+                ev.cwd, code_str, ev.command
+            ));
             if !ev.output_snippet.trim().is_empty() {
                 out.push_str(ev.output_snippet.trim());
                 out.push('\n');

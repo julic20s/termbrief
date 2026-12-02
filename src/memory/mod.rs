@@ -436,8 +436,8 @@ impl MemoryStore {
         let mut reaped = Vec::new();
 
         for rec in candidates {
-            let pre_boot = boot_ts
-                .is_some_and(|b| rec.updated_at + 2 < b && rec.created_at + 2 < b);
+            let pre_boot =
+                boot_ts.is_some_and(|b| rec.updated_at + 2 < b && rec.created_at + 2 < b);
 
             let pid_opt = rec
                 .pid

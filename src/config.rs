@@ -103,9 +103,9 @@ impl Default for CaptureConfig {
             poll_max_interval_secs: 300,
             skip_unchanged_poll: true,
             interactive_commands: vec![
-                "agy", "claude", "codex", "gemini", "aider", "vim", "nvim", "vi", "nano",
-                "emacs", "htop", "top", "btop", "less", "more", "man", "watch", "ssh", "mosh",
-                "tmux", "zellij", "lazygit", "tig", "k9s",
+                "agy", "claude", "codex", "gemini", "aider", "vim", "nvim", "vi", "nano", "emacs",
+                "htop", "top", "btop", "less", "more", "man", "watch", "ssh", "mosh", "tmux",
+                "zellij", "lazygit", "tig", "k9s",
             ]
             .into_iter()
             .map(String::from)
@@ -562,17 +562,27 @@ impl Config {
             Self::default_commented_toml().to_string()
         };
 
-        let mut doc = base_text
-            .parse::<DocumentMut>()
-            .unwrap_or_else(|_| Self::default_commented_toml().parse::<DocumentMut>().unwrap());
+        let mut doc = base_text.parse::<DocumentMut>().unwrap_or_else(|_| {
+            Self::default_commented_toml()
+                .parse::<DocumentMut>()
+                .unwrap()
+        });
 
         {
             let tbl = ensure_table(&mut doc, "capture");
             set_val(tbl, "mode", self.capture.mode.as_str());
-            set_val(tbl, "max_lines_per_cmd", self.capture.max_lines_per_cmd as i64);
+            set_val(
+                tbl,
+                "max_lines_per_cmd",
+                self.capture.max_lines_per_cmd as i64,
+            );
             set_val(tbl, "head_lines", self.capture.head_lines as i64);
             set_val(tbl, "tail_lines", self.capture.tail_lines as i64);
-            set_val(tbl, "max_chars_per_cmd", self.capture.max_chars_per_cmd as i64);
+            set_val(
+                tbl,
+                "max_chars_per_cmd",
+                self.capture.max_chars_per_cmd as i64,
+            );
             set_val(
                 tbl,
                 "poll_running_interval_secs",
@@ -616,7 +626,11 @@ impl Config {
                 "immediate_on_repo_change",
                 self.trigger.immediate_on_repo_change,
             );
-            set_val(tbl, "skip_trivial_commands", self.trigger.skip_trivial_commands);
+            set_val(
+                tbl,
+                "skip_trivial_commands",
+                self.trigger.skip_trivial_commands,
+            );
             set_str_array(tbl, "trivial_commands", &self.trigger.trivial_commands);
         }
 
@@ -664,7 +678,11 @@ impl Config {
             set_val(tbl, "redact_api_keys", self.redaction.redact_api_keys);
             set_val(tbl, "redact_cli_secrets", self.redaction.redact_cli_secrets);
             set_val(tbl, "redact_env_values", self.redaction.redact_env_values);
-            set_val(tbl, "redact_high_entropy", self.redaction.redact_high_entropy);
+            set_val(
+                tbl,
+                "redact_high_entropy",
+                self.redaction.redact_high_entropy,
+            );
             set_val(tbl, "redact_ips", self.redaction.redact_ips);
             set_val(
                 tbl,
@@ -673,7 +691,11 @@ impl Config {
             );
             set_val(tbl, "redact_emails", self.redaction.redact_emails);
             set_val(tbl, "redact_home_dir", self.redaction.redact_home_dir);
-            set_val(tbl, "entropy_min_len", self.redaction.entropy_min_len as i64);
+            set_val(
+                tbl,
+                "entropy_min_len",
+                self.redaction.entropy_min_len as i64,
+            );
             let ent_rounded = (self.redaction.entropy_threshold * 100.0).round() / 100.0;
             set_val(tbl, "entropy_threshold", ent_rounded);
             set_str_array(
@@ -954,9 +976,12 @@ fn set_str_array(tbl: &mut Table, key: &str, items: &[String]) {
         .and_then(|v| v.as_array_mut())
     {
         // Preserve multi-line formatting if existing array used newlines
-        let multiline = existing_arr
-            .iter()
-            .any(|v| v.decor().prefix().and_then(|s| s.as_str()).is_some_and(|p| p.contains('\n')));
+        let multiline = existing_arr.iter().any(|v| {
+            v.decor()
+                .prefix()
+                .and_then(|s| s.as_str())
+                .is_some_and(|p| p.contains('\n'))
+        });
         let trailing_decor = existing_arr.decor().clone();
         let trailing = existing_arr.trailing().clone();
         existing_arr.clear();
