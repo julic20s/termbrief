@@ -1,12 +1,19 @@
+pub mod picker;
 pub mod state;
 pub mod ui;
 
+use crate::auth::{mask_api_key, AuthStore};
 use crate::config::{AppPaths, Config};
 use crate::ipc::{send_request, IpcRequest, IpcResponse};
+use crate::llm::providers::{
+    fetch_provider_models, resolve_provider, CustomProviderConfig, ModelChoice, ModelSpec,
+    ProviderApi,
+};
 use crate::llm::LlmClient;
 use crate::tui::state::{
-    backspace_at, delete_at, insert_char_at, ActiveTab, DaemonStatusInfo, ModalState, ProbeStatus,
-    RedactionListKind, RedactionPane, TextTarget, TuiState, DEFAULT_SANDBOX_SAMPLE,
+    backspace_at, delete_at, insert_char_at, load_live_model_choices_for_tui, ActiveTab,
+    DaemonStatusInfo, ModalState, ProbeStatus, RedactionListKind, RedactionPane, TextTarget,
+    TuiState, DEFAULT_SANDBOX_SAMPLE,
 };
 use anyhow::{Context, Result};
 use crossterm::{
@@ -15,6 +22,7 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
+use std::collections::BTreeMap;
 use std::io;
 use std::time::{Duration, Instant};
 use tokio::net::UnixStream;
@@ -39,13 +47,14 @@ impl Drop for TerminalRestoreGuard {
 
 enum AsyncUiEvent {
     DaemonStatus(DaemonStatusInfo),
-    ProbeDone(Result<u64, String>),
+    ProbeDone(Result<(u64, String), String>),
+    ModelsLoaded(Vec<ModelChoice>),
 }
 
 pub async fn run_config_tui(paths: &AppPaths) -> Result<()> {
     // SAFETY: `STDOUT_FILENO` is a valid standard descriptor; `isatty` has no preconditions.
     if unsafe { libc::isatty(libc::STDOUT_FILENO) } != 1 {
-        anyhow::bail!("`tbrief config` TUI 需要在交互式终端 (TTY) 中运行；非交互环境请使用 `tbrief config show` 或 `tbrief config set <key> <val>`。");
+        anyhow::bail!("`tbrief config` TUI 需要在交互式终端 (TTY) 中运行；非交互环境请使用 `tbrief config show`、`tbrief auth` 或 `tbrief model <provider/model>`。");
     }
 
     // Install panic hook so terminal state is always restored cleanly
@@ -57,7 +66,13 @@ pub async fn run_config_tui(paths: &AppPaths) -> Result<()> {
     }));
 
     let initial_cfg = Config::load_file_only(&paths.config_file)?;
-    let mut app = TuiState::new(paths.config_file.clone(), initial_cfg);
+    let initial_auth = AuthStore::load(&paths.auth_file)?;
+    let mut app = TuiState::with_auth(
+        paths.config_file.clone(),
+        paths.auth_file.clone(),
+        initial_cfg,
+        initial_auth,
+    );
 
     let _guard = TerminalRestoreGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
@@ -66,16 +81,23 @@ pub async fn run_config_tui(paths: &AppPaths) -> Result<()> {
 
     let (tx, mut rx) = mpsc::unbounded_channel::<AsyncUiEvent>();
 
-    // Initial daemon status check (without auto-spawning if offline)
+    // Initial daemon status check & background live `/models` discovery
     spawn_daemon_probe(paths.clone(), tx.clone());
+    spawn_model_discovery(&mut app, &tx);
     let mut last_daemon_poll = Instant::now();
 
     while !app.should_quit {
         while let Ok(ev) = rx.try_recv() {
             match ev {
                 AsyncUiEvent::DaemonStatus(info) => app.daemon = info,
-                AsyncUiEvent::ProbeDone(Ok(ms)) => app.probe = ProbeStatus::Success(ms),
+                AsyncUiEvent::ProbeDone(Ok((ms, spec))) => {
+                    app.probe = ProbeStatus::Success { ms, spec };
+                }
                 AsyncUiEvent::ProbeDone(Err(e)) => app.probe = ProbeStatus::Failed(e),
+                AsyncUiEvent::ModelsLoaded(choices) => {
+                    app.model_choices = choices;
+                    app.syncing_models = false;
+                }
             }
         }
 
@@ -97,6 +119,17 @@ pub async fn run_config_tui(paths: &AppPaths) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn spawn_model_discovery(app: &mut TuiState, tx: &mpsc::UnboundedSender<AsyncUiEvent>) {
+    app.syncing_models = true;
+    let cfg_clone = app.draft.clone();
+    let auth_clone = app.auth.clone();
+    let tx_clone = tx.clone();
+    tokio::spawn(async move {
+        let choices = load_live_model_choices_for_tui(cfg_clone, auth_clone).await;
+        let _ = tx_clone.send(AsyncUiEvent::ModelsLoaded(choices));
+    });
 }
 
 fn spawn_daemon_probe(paths: AppPaths, tx: mpsc::UnboundedSender<AsyncUiEvent>) {
@@ -127,9 +160,29 @@ fn spawn_daemon_probe(paths: AppPaths, tx: mpsc::UnboundedSender<AsyncUiEvent>) 
     });
 }
 
+async fn notify_daemon_only(app: &mut TuiState, paths: &AppPaths) {
+    if paths.socket_file.exists() && UnixStream::connect(&paths.socket_file).await.is_ok() {
+        let _ = send_request(paths, &IpcRequest::ReloadConfig, false).await;
+        if let Ok(IpcResponse::Pong {
+            pid,
+            config_generation,
+            last_config_error,
+            ..
+        }) = send_request(paths, &IpcRequest::Ping, false).await
+        {
+            app.daemon = DaemonStatusInfo {
+                online: true,
+                pid: Some(pid),
+                config_generation,
+                last_config_error,
+            };
+        }
+    }
+}
+
 async fn save_and_sync(app: &mut TuiState, paths: &AppPaths) -> bool {
     if let Err(e) = app.draft.save_preserving_comments(&app.config_path) {
-        app.status_banner = Some((format!("保存失败: {}", e), true));
+        app.status_banner = Some((format!("保存失败: {e}"), true));
         return false;
     }
     app.saved = app.draft.clone();
@@ -161,7 +214,7 @@ async fn save_and_sync(app: &mut TuiState, paths: &AppPaths) -> bool {
                 ));
             }
             Ok(IpcResponse::Error { message }) => {
-                app.status_banner = Some((format!("守护进程热加载报错: {}", message), true));
+                app.status_banner = Some((format!("守护进程热加载报错: {message}"), true));
                 return false;
             }
             _ => {
@@ -188,7 +241,7 @@ async fn handle_key_event(
 
     // Handle active modal first
     if !matches!(app.modal, ModalState::None) {
-        handle_modal_key(app, paths, key).await;
+        handle_modal_key(app, paths, tx, key).await;
         return;
     }
 
@@ -250,8 +303,13 @@ async fn handle_key_event(
     }
 }
 
-async fn handle_modal_key(app: &mut TuiState, paths: &AppPaths, key: KeyEvent) {
-    match &mut app.modal {
+async fn handle_modal_key(
+    app: &mut TuiState,
+    paths: &AppPaths,
+    tx: &mpsc::UnboundedSender<AsyncUiEvent>,
+    key: KeyEvent,
+) {
+    match app.modal.clone() {
         ModalState::ConfirmQuit => match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                 if save_and_sync(app, paths).await {
@@ -268,101 +326,747 @@ async fn handle_modal_key(app: &mut TuiState, paths: &AppPaths, key: KeyEvent) {
             }
             _ => {}
         },
-        ModalState::EditText {
-            buf,
-            cursor,
-            secret,
-            reveal_secret,
-            error,
-            ..
-        } => {
-            if key.modifiers.contains(KeyModifiers::CONTROL)
-                && key.code == KeyCode::Char('r')
-                && *secret
+        ModalState::EditText { .. } => {
+            if let ModalState::EditText {
+                ref mut buf,
+                ref mut cursor,
+                secret,
+                ref mut reveal_secret,
+                ref mut error,
+                ..
+            } = app.modal
             {
-                *reveal_secret = !*reveal_secret;
-                return;
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && key.code == KeyCode::Char('r')
+                    && secret
+                {
+                    *reveal_secret = !*reveal_secret;
+                    return;
+                }
+                match key.code {
+                    KeyCode::Esc => app.modal = ModalState::None,
+                    KeyCode::Enter => {
+                        app.commit_text_modal();
+                    }
+                    KeyCode::Left => {
+                        *cursor = cursor.saturating_sub(1);
+                    }
+                    KeyCode::Right => {
+                        let len = buf.chars().count();
+                        if *cursor < len {
+                            *cursor += 1;
+                        }
+                    }
+                    KeyCode::Home => *cursor = 0,
+                    KeyCode::End => *cursor = buf.chars().count(),
+                    KeyCode::Backspace => {
+                        *error = None;
+                        backspace_at(buf, cursor);
+                    }
+                    KeyCode::Delete => {
+                        *error = None;
+                        delete_at(buf, *cursor);
+                    }
+                    KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        *error = None;
+                        insert_char_at(buf, cursor, c);
+                    }
+                    _ => {}
+                }
             }
-            match key.code {
-                KeyCode::Esc => app.modal = ModalState::None,
-                KeyCode::Enter => {
-                    app.commit_text_modal();
-                }
-                KeyCode::Left => {
-                    *cursor = cursor.saturating_sub(1);
-                }
-                KeyCode::Right => {
-                    let len = buf.chars().count();
-                    if *cursor < len {
-                        *cursor += 1;
+        }
+        ModalState::ConnectProvider {
+            mut search,
+            mut cursor,
+            mut selected,
+        } => {
+            let providers = app.all_providers();
+            let filtered = app.filtered_provider_indices(&search);
+            let total = filtered.len() + 1;
+
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                && key.code == KeyCode::Char('d')
+                && selected < filtered.len()
+            {
+                let prov = &providers[filtered[selected]];
+                if app.auth.remove(&prov.id) {
+                    if let Err(e) = app.auth.save(&app.auth_path) {
+                        app.status_banner = Some((format!("更新 auth.json 失败: {e}"), true));
+                    } else {
+                        app.refresh_static_choices();
+                        spawn_model_discovery(app, tx);
+                        notify_daemon_only(app, paths).await;
+                        app.status_banner =
+                            Some((format!("✓ 已从 auth.json 移除 {} 密钥", prov.name), false));
                     }
                 }
-                KeyCode::Home => *cursor = 0,
-                KeyCode::End => *cursor = buf.chars().count(),
+                return;
+            }
+
+            match key.code {
+                KeyCode::Esc => {
+                    app.modal = ModalState::None;
+                }
+                KeyCode::Down => {
+                    selected = (selected + 1) % total;
+                    app.modal = ModalState::ConnectProvider {
+                        search,
+                        cursor,
+                        selected,
+                    };
+                }
+                KeyCode::Up => {
+                    selected = (selected + total - 1) % total;
+                    app.modal = ModalState::ConnectProvider {
+                        search,
+                        cursor,
+                        selected,
+                    };
+                }
+                KeyCode::Enter => {
+                    if selected < filtered.len() {
+                        let prov = providers[filtered[selected]].clone();
+                        if prov.keyless_local {
+                            let discovered =
+                                fetch_provider_models(&prov, None, Duration::from_millis(600))
+                                    .await
+                                    .ok()
+                                    .filter(|m| !m.is_empty());
+                            let def_m = discovered
+                                .and_then(|v| v.into_iter().next())
+                                .or_else(|| prov.default_model.clone())
+                                .unwrap_or_else(|| "local-model".to_owned());
+                            app.draft.llm.model = format!("{}/{def_m}", prov.id);
+                            app.probe = ProbeStatus::Idle;
+                            spawn_model_discovery(app, tx);
+                            app.status_banner = Some((
+                                format!(
+                                    "已选用本地服务商 {} -> {} (按 Ctrl+S 保存生效)",
+                                    prov.name, app.draft.llm.model
+                                ),
+                                false,
+                            ));
+                            app.modal = ModalState::None;
+                        } else {
+                            let existing = app.auth.get_api_key(&prov.id).unwrap_or("").to_owned();
+                            let cur = existing.chars().count();
+                            app.modal = ModalState::EnterProviderKey {
+                                provider: prov,
+                                buf: existing,
+                                cursor: cur,
+                                reveal: false,
+                                error: None,
+                            };
+                        }
+                    } else {
+                        app.modal = ModalState::AddCustomProvider {
+                            field: 0,
+                            id: String::new(),
+                            name: String::new(),
+                            api: ProviderApi::OpenaiCompatible,
+                            base_url: String::new(),
+                            key: String::new(),
+                            reveal: false,
+                            error: None,
+                        };
+                    }
+                }
+                KeyCode::Left => {
+                    cursor = cursor.saturating_sub(1);
+                    app.modal = ModalState::ConnectProvider {
+                        search,
+                        cursor,
+                        selected,
+                    };
+                }
+                KeyCode::Right => {
+                    let len = search.chars().count();
+                    if cursor < len {
+                        cursor += 1;
+                    }
+                    app.modal = ModalState::ConnectProvider {
+                        search,
+                        cursor,
+                        selected,
+                    };
+                }
                 KeyCode::Backspace => {
-                    *error = None;
-                    backspace_at(buf, cursor);
+                    backspace_at(&mut search, &mut cursor);
+                    app.modal = ModalState::ConnectProvider {
+                        search,
+                        cursor,
+                        selected: 0,
+                    };
                 }
                 KeyCode::Delete => {
-                    *error = None;
-                    delete_at(buf, *cursor);
+                    delete_at(&mut search, cursor);
+                    app.modal = ModalState::ConnectProvider {
+                        search,
+                        cursor,
+                        selected: 0,
+                    };
                 }
                 KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    *error = None;
-                    insert_char_at(buf, cursor, c);
+                    insert_char_at(&mut search, &mut cursor, c);
+                    app.modal = ModalState::ConnectProvider {
+                        search,
+                        cursor,
+                        selected: 0,
+                    };
                 }
                 _ => {}
             }
         }
-        ModalState::EditCustomRule {
-            field,
-            name,
-            pattern,
-            placeholder,
-            error,
+        ModalState::EnterProviderKey {
+            provider,
+            mut buf,
+            mut cursor,
+            mut reveal,
             ..
-        } => match key.code {
-            KeyCode::Esc => app.modal = ModalState::None,
-            KeyCode::Tab | KeyCode::Down => *field = (*field + 1) % 3,
-            KeyCode::BackTab | KeyCode::Up => *field = (*field + 2) % 3,
-            KeyCode::Enter => {
-                app.commit_custom_rule_modal();
-            }
-            KeyCode::Backspace => {
-                *error = None;
-                let target_str = match *field {
-                    0 => name,
-                    1 => pattern,
-                    _ => placeholder,
+        } => {
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('r') {
+                reveal = !reveal;
+                app.modal = ModalState::EnterProviderKey {
+                    provider,
+                    buf,
+                    cursor,
+                    reveal,
+                    error: None,
                 };
-                target_str.pop();
+                return;
             }
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                *error = None;
-                let target_str = match *field {
-                    0 => name,
-                    1 => pattern,
-                    _ => placeholder,
+            match key.code {
+                KeyCode::Esc => {
+                    app.modal = ModalState::ConnectProvider {
+                        search: String::new(),
+                        cursor: 0,
+                        selected: 0,
+                    };
+                }
+                KeyCode::Enter => {
+                    let trimmed = buf.trim().to_owned();
+                    if trimmed.is_empty() {
+                        app.modal = ModalState::EnterProviderKey {
+                            provider,
+                            buf,
+                            cursor,
+                            reveal,
+                            error: Some("API Key 不能为空".to_owned()),
+                        };
+                        return;
+                    }
+                    app.auth.set_api_key(&provider.id, &trimmed);
+                    if let Err(e) = app.auth.save(&app.auth_path) {
+                        app.modal = ModalState::EnterProviderKey {
+                            provider,
+                            buf,
+                            cursor,
+                            reveal,
+                            error: Some(format!("写入 auth.json 失败: {e}")),
+                        };
+                        return;
+                    }
+                    app.probe = ProbeStatus::Idle;
+                    app.refresh_static_choices();
+                    spawn_model_discovery(app, tx);
+                    notify_daemon_only(app, paths).await;
+                    app.status_banner = Some((
+                        format!(
+                            "✓ 已保存 {} 密钥 ({}) 至 auth.json",
+                            provider.name,
+                            mask_api_key(&trimmed)
+                        ),
+                        false,
+                    ));
+                    app.modal = ModalState::None;
+                }
+                KeyCode::Left => {
+                    cursor = cursor.saturating_sub(1);
+                    app.modal = ModalState::EnterProviderKey {
+                        provider,
+                        buf,
+                        cursor,
+                        reveal,
+                        error: None,
+                    };
+                }
+                KeyCode::Right => {
+                    let len = buf.chars().count();
+                    if cursor < len {
+                        cursor += 1;
+                    }
+                    app.modal = ModalState::EnterProviderKey {
+                        provider,
+                        buf,
+                        cursor,
+                        reveal,
+                        error: None,
+                    };
+                }
+                KeyCode::Home => {
+                    app.modal = ModalState::EnterProviderKey {
+                        provider,
+                        buf,
+                        cursor: 0,
+                        reveal,
+                        error: None,
+                    };
+                }
+                KeyCode::End => {
+                    let len = buf.chars().count();
+                    app.modal = ModalState::EnterProviderKey {
+                        provider,
+                        buf,
+                        cursor: len,
+                        reveal,
+                        error: None,
+                    };
+                }
+                KeyCode::Backspace => {
+                    backspace_at(&mut buf, &mut cursor);
+                    app.modal = ModalState::EnterProviderKey {
+                        provider,
+                        buf,
+                        cursor,
+                        reveal,
+                        error: None,
+                    };
+                }
+                KeyCode::Delete => {
+                    delete_at(&mut buf, cursor);
+                    app.modal = ModalState::EnterProviderKey {
+                        provider,
+                        buf,
+                        cursor,
+                        reveal,
+                        error: None,
+                    };
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    insert_char_at(&mut buf, &mut cursor, c);
+                    app.modal = ModalState::EnterProviderKey {
+                        provider,
+                        buf,
+                        cursor,
+                        reveal,
+                        error: None,
+                    };
+                }
+                _ => {}
+            }
+        }
+        ModalState::AddCustomProvider {
+            mut field,
+            mut id,
+            mut name,
+            mut api,
+            mut base_url,
+            key: mut key_buf,
+            mut reveal,
+            ..
+        } => {
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('r') {
+                reveal = !reveal;
+                app.modal = ModalState::AddCustomProvider {
+                    field,
+                    id,
+                    name,
+                    api,
+                    base_url,
+                    key: key_buf,
+                    reveal,
+                    error: None,
                 };
-                target_str.push(c);
+                return;
             }
-            _ => {}
-        },
+            match key.code {
+                KeyCode::Esc => {
+                    app.modal = ModalState::ConnectProvider {
+                        search: String::new(),
+                        cursor: 0,
+                        selected: 0,
+                    };
+                }
+                KeyCode::Tab | KeyCode::Down => {
+                    field = (field + 1) % 5;
+                    app.modal = ModalState::AddCustomProvider {
+                        field,
+                        id,
+                        name,
+                        api,
+                        base_url,
+                        key: key_buf,
+                        reveal,
+                        error: None,
+                    };
+                }
+                KeyCode::BackTab | KeyCode::Up => {
+                    field = (field + 4) % 5;
+                    app.modal = ModalState::AddCustomProvider {
+                        field,
+                        id,
+                        name,
+                        api,
+                        base_url,
+                        key: key_buf,
+                        reveal,
+                        error: None,
+                    };
+                }
+                KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if field == 2 => {
+                    api = api.toggle();
+                    app.modal = ModalState::AddCustomProvider {
+                        field,
+                        id,
+                        name,
+                        api,
+                        base_url,
+                        key: key_buf,
+                        reveal,
+                        error: None,
+                    };
+                }
+                KeyCode::Enter => {
+                    let clean_id = id.trim().to_ascii_lowercase();
+                    let clean_url = base_url.trim().to_owned();
+                    if clean_id.is_empty() || clean_id.contains('/') || clean_id.contains(' ') {
+                        app.modal = ModalState::AddCustomProvider {
+                            field,
+                            id,
+                            name,
+                            api,
+                            base_url,
+                            key: key_buf,
+                            reveal,
+                            error: Some("服务商 ID 不能为空且不能含空格或 '/'".to_owned()),
+                        };
+                        return;
+                    }
+                    if !clean_url.starts_with("http://") && !clean_url.starts_with("https://") {
+                        app.modal = ModalState::AddCustomProvider {
+                            field,
+                            id,
+                            name,
+                            api,
+                            base_url,
+                            key: key_buf,
+                            reveal,
+                            error: Some("Base URL 必须以 http:// 或 https:// 开头".to_owned()),
+                        };
+                        return;
+                    }
+
+                    app.draft.providers.insert(
+                        clean_id.clone(),
+                        CustomProviderConfig {
+                            name: if name.trim().is_empty() {
+                                None
+                            } else {
+                                Some(name.trim().to_owned())
+                            },
+                            api,
+                            base_url: clean_url,
+                            env: Vec::new(),
+                            models: Vec::new(),
+                            extra_headers: BTreeMap::new(),
+                        },
+                    );
+
+                    if !key_buf.trim().is_empty() {
+                        app.auth.set_api_key(&clean_id, key_buf.trim());
+                        let _ = app.auth.save(&app.auth_path);
+                    }
+
+                    if let Some(desc) = resolve_provider(&clean_id, &app.draft.providers) {
+                        if let Ok(live_m) = fetch_provider_models(
+                            &desc,
+                            if key_buf.trim().is_empty() {
+                                None
+                            } else {
+                                Some(key_buf.trim())
+                            },
+                            Duration::from_millis(2000),
+                        )
+                        .await
+                        {
+                            if let Some(entry) = app.draft.providers.get_mut(&clean_id) {
+                                entry.models = live_m.into_iter().take(20).collect();
+                            }
+                        }
+                    }
+
+                    app.refresh_static_choices();
+                    spawn_model_discovery(app, tx);
+                    app.status_banner = Some((
+                        format!("✓ 已添加自定义服务商 `{clean_id}` (按 Ctrl+S 保存配置)"),
+                        false,
+                    ));
+                    app.modal = ModalState::None;
+                }
+                KeyCode::Backspace => {
+                    match field {
+                        0 => {
+                            id.pop();
+                        }
+                        1 => {
+                            name.pop();
+                        }
+                        3 => {
+                            base_url.pop();
+                        }
+                        4 => {
+                            key_buf.pop();
+                        }
+                        _ => {}
+                    }
+                    app.modal = ModalState::AddCustomProvider {
+                        field,
+                        id,
+                        name,
+                        api,
+                        base_url,
+                        key: key_buf,
+                        reveal,
+                        error: None,
+                    };
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    match field {
+                        0 => id.push(c),
+                        1 => name.push(c),
+                        3 => base_url.push(c),
+                        4 => key_buf.push(c),
+                        _ => {}
+                    }
+                    app.modal = ModalState::AddCustomProvider {
+                        field,
+                        id,
+                        name,
+                        api,
+                        base_url,
+                        key: key_buf,
+                        reveal,
+                        error: None,
+                    };
+                }
+                _ => {}
+            }
+        }
+        ModalState::SelectModel {
+            for_small,
+            mut query,
+            mut cursor,
+            mut selected,
+            ..
+        } => {
+            let filtered = app.filtered_model_indices(&query);
+            let show_auto = query.trim().is_empty();
+            let offset = usize::from(show_auto);
+            let custom_spec = if ModelSpec::parse(&query).is_ok()
+                && !filtered.iter().any(|&i| {
+                    app.model_choices[i]
+                        .full_spec
+                        .eq_ignore_ascii_case(query.trim())
+                }) {
+                Some(query.trim().to_owned())
+            } else {
+                None
+            };
+            let total = offset + filtered.len() + usize::from(custom_spec.is_some());
+
+            match key.code {
+                KeyCode::Esc => {
+                    app.modal = ModalState::None;
+                }
+                KeyCode::Down => {
+                    if total > 0 {
+                        selected = (selected + 1) % total;
+                    }
+                    app.modal = ModalState::SelectModel {
+                        for_small,
+                        query,
+                        cursor,
+                        selected,
+                        error: None,
+                    };
+                }
+                KeyCode::Up => {
+                    if total > 0 {
+                        selected = (selected + total - 1) % total;
+                    }
+                    app.modal = ModalState::SelectModel {
+                        for_small,
+                        query,
+                        cursor,
+                        selected,
+                        error: None,
+                    };
+                }
+                KeyCode::Enter => {
+                    if show_auto && selected == 0 {
+                        if for_small {
+                            app.draft.llm.small_model.clear();
+                        } else {
+                            app.draft.llm.model.clear();
+                        }
+                        app.probe = ProbeStatus::Idle;
+                        app.modal = ModalState::None;
+                        return;
+                    }
+
+                    let chosen_opt = if selected >= offset && selected < offset + filtered.len() {
+                        Some(
+                            app.model_choices[filtered[selected - offset]]
+                                .full_spec
+                                .clone(),
+                        )
+                    } else {
+                        custom_spec
+                    };
+
+                    if let Some(chosen) = chosen_opt {
+                        if let Ok(spec) = ModelSpec::parse(&chosen) {
+                            if resolve_provider(&spec.provider_id, &app.draft.providers).is_none() {
+                                app.modal = ModalState::SelectModel {
+                                    for_small,
+                                    query,
+                                    cursor,
+                                    selected,
+                                    error: Some(format!(
+                                        "未知服务商 '{}'，请先按 [c] 新增自定义服务商",
+                                        spec.provider_id
+                                    )),
+                                };
+                                return;
+                            }
+                            if for_small {
+                                app.draft.llm.small_model = chosen;
+                            } else {
+                                app.draft.llm.model = chosen;
+                            }
+                            app.probe = ProbeStatus::Idle;
+                            app.modal = ModalState::None;
+                        }
+                    }
+                }
+                KeyCode::Left => {
+                    cursor = cursor.saturating_sub(1);
+                    app.modal = ModalState::SelectModel {
+                        for_small,
+                        query,
+                        cursor,
+                        selected,
+                        error: None,
+                    };
+                }
+                KeyCode::Right => {
+                    let len = query.chars().count();
+                    if cursor < len {
+                        cursor += 1;
+                    }
+                    app.modal = ModalState::SelectModel {
+                        for_small,
+                        query,
+                        cursor,
+                        selected,
+                        error: None,
+                    };
+                }
+                KeyCode::Backspace => {
+                    backspace_at(&mut query, &mut cursor);
+                    app.modal = ModalState::SelectModel {
+                        for_small,
+                        query,
+                        cursor,
+                        selected: 0,
+                        error: None,
+                    };
+                }
+                KeyCode::Delete => {
+                    delete_at(&mut query, cursor);
+                    app.modal = ModalState::SelectModel {
+                        for_small,
+                        query,
+                        cursor,
+                        selected: 0,
+                        error: None,
+                    };
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    insert_char_at(&mut query, &mut cursor, c);
+                    app.modal = ModalState::SelectModel {
+                        for_small,
+                        query,
+                        cursor,
+                        selected: 0,
+                        error: None,
+                    };
+                }
+                _ => {}
+            }
+        }
+        ModalState::EditCustomRule { .. } => {
+            if let ModalState::EditCustomRule {
+                ref mut field,
+                ref mut name,
+                ref mut pattern,
+                ref mut placeholder,
+                ref mut error,
+                ..
+            } = app.modal
+            {
+                match key.code {
+                    KeyCode::Esc => app.modal = ModalState::None,
+                    KeyCode::Tab | KeyCode::Down => *field = (*field + 1) % 3,
+                    KeyCode::BackTab | KeyCode::Up => *field = (*field + 2) % 3,
+                    KeyCode::Enter => {
+                        app.commit_custom_rule_modal();
+                    }
+                    KeyCode::Backspace => {
+                        *error = None;
+                        let target_str = match *field {
+                            0 => name,
+                            1 => pattern,
+                            _ => placeholder,
+                        };
+                        target_str.pop();
+                    }
+                    KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        *error = None;
+                        let target_str = match *field {
+                            0 => name,
+                            1 => pattern,
+                            _ => placeholder,
+                        };
+                        target_str.push(c);
+                    }
+                    _ => {}
+                }
+            }
+        }
         ModalState::None => {}
     }
 }
 
 fn handle_llm_tab_key(app: &mut TuiState, tx: &mpsc::UnboundedSender<AsyncUiEvent>, key: KeyEvent) {
-    const COUNT: usize = 10;
+    const COUNT: usize = 7;
     match key.code {
         KeyCode::Down | KeyCode::Char('j') => app.llm_idx = (app.llm_idx + 1) % COUNT,
         KeyCode::Up | KeyCode::Char('k') => app.llm_idx = (app.llm_idx + COUNT - 1) % COUNT,
+        KeyCode::Char('c') => {
+            app.modal = ModalState::ConnectProvider {
+                search: String::new(),
+                cursor: 0,
+                selected: 0,
+            };
+        }
         KeyCode::Char('t') => {
             app.probe = ProbeStatus::Testing;
-            let draft_llm = app.draft.llm.clone();
+            let draft_cfg = app.draft.clone();
+            let auth_clone = app.auth.clone();
             let tx_clone = tx.clone();
             tokio::spawn(async move {
-                let res = match LlmClient::new(draft_llm) {
+                let res = match LlmClient::from_config(&draft_cfg, &auth_clone) {
                     Ok(client) => client.probe_connection().await.map_err(|e| e.to_string()),
                     Err(e) => Err(e.to_string()),
                 };
@@ -372,23 +1076,22 @@ fn handle_llm_tab_key(app: &mut TuiState, tx: &mpsc::UnboundedSender<AsyncUiEven
         KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') => {
             let forward = key.code != KeyCode::Left;
             match app.llm_idx {
-                0 => app.cycle_preset(forward),
-                6 => app.draft.llm.disable_title_thinking = !app.draft.llm.disable_title_thinking,
-                7 => {
+                3 => app.draft.llm.disable_title_thinking = !app.draft.llm.disable_title_thinking,
+                4 => {
                     app.draft.llm.language = if app.draft.llm.language == "zh-CN" {
                         "en".into()
                     } else {
                         "zh-CN".into()
                     };
                 }
-                8 => {
+                5 => {
                     let delta = if forward { 0.1 } else { -0.1 };
                     app.draft.llm.temperature = ((app.draft.llm.temperature + delta) * 10.0)
                         .round()
                         .clamp(0.0, 20.0)
                         / 10.0;
                 }
-                9 => {
+                6 => {
                     if forward {
                         app.draft.llm.timeout_secs = (app.draft.llm.timeout_secs + 5).min(300);
                     } else {
@@ -400,55 +1103,50 @@ fn handle_llm_tab_key(app: &mut TuiState, tx: &mpsc::UnboundedSender<AsyncUiEven
             }
         }
         KeyCode::Enter => match app.llm_idx {
-            0 => app.cycle_preset(true),
+            0 => {
+                app.modal = ModalState::ConnectProvider {
+                    search: String::new(),
+                    cursor: 0,
+                    selected: 0,
+                };
+            }
             1 => {
-                let cur = app.draft.llm.base_url.clone();
-                app.open_text_modal("接口地址 (base_url)", &cur, false, TextTarget::BaseUrl);
+                if !app.syncing_models {
+                    spawn_model_discovery(app, tx);
+                }
+                app.modal = ModalState::SelectModel {
+                    for_small: false,
+                    query: String::new(),
+                    cursor: 0,
+                    selected: 0,
+                    error: None,
+                };
             }
             2 => {
-                let cur = app.draft.llm.api_key_env.clone();
-                app.open_text_modal(
-                    "密钥环境变量名 (api_key_env)",
-                    &cur,
-                    false,
-                    TextTarget::ApiKeyEnv,
-                );
+                if !app.syncing_models {
+                    spawn_model_discovery(app, tx);
+                }
+                app.modal = ModalState::SelectModel {
+                    for_small: true,
+                    query: String::new(),
+                    cursor: 0,
+                    selected: 0,
+                    error: None,
+                };
             }
-            3 => {
-                let cur = app.draft.llm.api_key.clone();
-                app.open_text_modal("直填 API Key", &cur, true, TextTarget::ApiKeyDirect);
-            }
+            3 => app.draft.llm.disable_title_thinking = !app.draft.llm.disable_title_thinking,
             4 => {
-                let cur = app.draft.llm.title_model.clone();
-                app.open_text_modal(
-                    "标题模型 (title_model)",
-                    &cur,
-                    false,
-                    TextTarget::TitleModel,
-                );
-            }
-            5 => {
-                let cur = app.draft.llm.summary_model.clone();
-                app.open_text_modal(
-                    "总结模型 (留空则复用标题模型)",
-                    &cur,
-                    false,
-                    TextTarget::SummaryModel,
-                );
-            }
-            6 => app.draft.llm.disable_title_thinking = !app.draft.llm.disable_title_thinking,
-            7 => {
                 app.draft.llm.language = if app.draft.llm.language == "zh-CN" {
                     "en".into()
                 } else {
                     "zh-CN".into()
                 };
             }
-            8 => {
+            5 => {
                 let cur = format!("{:.2}", app.draft.llm.temperature);
                 app.open_text_modal("采样温度 (0.0 ~ 2.0)", &cur, false, TextTarget::Temperature);
             }
-            9 => {
+            6 => {
                 let cur = app.draft.llm.timeout_secs.to_string();
                 app.open_text_modal("请求超时秒数", &cur, false, TextTarget::TimeoutSecs);
             }

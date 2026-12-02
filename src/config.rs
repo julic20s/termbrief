@@ -1,9 +1,12 @@
+use crate::llm::providers::{
+    find_builtin_provider, resolve_provider, CustomProviderConfig, ModelSpec, ProviderApi,
+};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, Value};
+use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -58,6 +61,8 @@ pub struct Config {
     pub trigger: TriggerConfig,
     pub memory: MemoryConfig,
     pub llm: LlmConfig,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub providers: BTreeMap<String, CustomProviderConfig>,
     pub redaction: RedactionConfig,
     pub daemon: DaemonConfig,
 }
@@ -233,60 +238,27 @@ impl Default for MemoryConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LlmConfig {
-    pub base_url: String,
-    pub api_key: String,
-    pub api_key_env: String,
-    pub title_model: String,
-    pub summary_model: String,
+    /// Primary model (`provider/model`) for `tbrief sum` & `-q` queries.
+    /// Empty (`""`) automatically picks the first authenticated provider's default model.
+    pub model: String,
+    /// Lightweight model (`provider/model`) for background window titles & L1 transitions.
+    /// Empty (`""`) follows `model` (or uses the provider's lightweight default in auto mode).
+    pub small_model: String,
     pub disable_title_thinking: bool,
     pub timeout_secs: u64,
     pub temperature: f32,
     pub language: String,
-    pub extra_headers: HashMap<String, String>,
 }
 
 impl Default for LlmConfig {
     fn default() -> Self {
         Self {
-            base_url: "https://api.openai.com/v1".to_string(),
-            api_key: String::new(),
-            api_key_env: "OPENAI_API_KEY".to_string(),
-            title_model: "gpt-4o-mini".to_string(),
-            summary_model: String::new(),
+            model: String::new(),
+            small_model: String::new(),
             disable_title_thinking: true,
             timeout_secs: 25,
             temperature: 0.2,
             language: "zh-CN".to_string(),
-            extra_headers: HashMap::new(),
-        }
-    }
-}
-
-impl LlmConfig {
-    pub fn resolve_api_key(&self) -> Option<String> {
-        if !self.api_key.trim().is_empty() {
-            return Some(self.api_key.trim().to_string());
-        }
-        if !self.api_key_env.trim().is_empty() {
-            if let Ok(val) = std::env::var(self.api_key_env.trim()) {
-                if !val.trim().is_empty() {
-                    return Some(val.trim().to_string());
-                }
-            }
-        }
-        if let Ok(val) = std::env::var("TERMBRIEF_API_KEY") {
-            if !val.trim().is_empty() {
-                return Some(val.trim().to_string());
-            }
-        }
-        None
-    }
-
-    pub fn effective_summary_model(&self) -> &str {
-        if self.summary_model.trim().is_empty() {
-            &self.title_model
-        } else {
-            self.summary_model.trim()
         }
     }
 }
@@ -402,6 +374,7 @@ impl Default for DaemonConfig {
 #[derive(Debug, Clone)]
 pub struct AppPaths {
     pub config_file: PathBuf,
+    pub auth_file: PathBuf,
     pub data_dir: PathBuf,
     pub db_file: PathBuf,
     pub runtime_dir: PathBuf,
@@ -421,12 +394,16 @@ impl AppPaths {
             .or_else(|| dirs::data_local_dir().map(|d| d.join("termbrief")))
             .unwrap_or_else(|| PathBuf::from("/tmp/termbrief-data"));
 
+        let auth_file = std::env::var_os("TERMBRIEF_AUTH_FILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| data_dir.join("auth.json"));
+
         // SAFETY: `getuid(2)` is always safe to call and has no preconditions.
         let uid = unsafe { libc::getuid() };
         let runtime_dir = std::env::var_os("TERMBRIEF_RUNTIME_DIR")
             .map(PathBuf::from)
             .or_else(|| dirs::runtime_dir().map(|d| d.join("termbrief")))
-            .unwrap_or_else(|| std::env::temp_dir().join(format!("termbrief-{}", uid)));
+            .unwrap_or_else(|| std::env::temp_dir().join(format!("termbrief-{uid}")));
 
         let socket_file = std::env::var_os("TERMBRIEF_SOCKET_PATH")
             .map(PathBuf::from)
@@ -434,6 +411,7 @@ impl AppPaths {
 
         Self {
             config_file: config_dir.join("config.toml"),
+            auth_file,
             db_file: data_dir.join("memory.db"),
             log_file: data_dir.join("daemon.log"),
             data_dir,
@@ -475,19 +453,14 @@ impl Config {
                 _ => {}
             }
         }
-        if let Ok(url) = std::env::var("TERMBRIEF_BASE_URL") {
-            if !url.trim().is_empty() {
-                cfg.llm.base_url = url.trim().to_string();
-            }
-        }
         if let Ok(model) = std::env::var("TERMBRIEF_MODEL") {
             if !model.trim().is_empty() {
-                cfg.llm.title_model = model.trim().to_string();
+                cfg.llm.model = model.trim().to_string();
             }
         }
-        if let Ok(summary_model) = std::env::var("TERMBRIEF_SUMMARY_MODEL") {
-            if !summary_model.trim().is_empty() {
-                cfg.llm.summary_model = summary_model.trim().to_string();
+        if let Ok(small_model) = std::env::var("TERMBRIEF_SMALL_MODEL") {
+            if !small_model.trim().is_empty() {
+                cfg.llm.small_model = small_model.trim().to_string();
             }
         }
 
@@ -507,13 +480,45 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
-        let url = self.llm.base_url.trim();
-        if !url.starts_with("http://") && !url.starts_with("https://") {
-            anyhow::bail!("llm.base_url 必须以 http:// 或 https:// 开头");
+        for (id, prov) in &self.providers {
+            let trimmed_id = id.trim();
+            if trimmed_id.is_empty() || trimmed_id.contains('/') {
+                anyhow::bail!("providers 键名无效 '{}': 不能为空且不能包含 '/'", id);
+            }
+            let url = prov.base_url.trim();
+            if find_builtin_provider(trimmed_id).is_none() && url.is_empty() {
+                anyhow::bail!("自定义服务商 [providers.{}] 必须填写 base_url", trimmed_id);
+            }
+            if !url.is_empty() && !url.starts_with("http://") && !url.starts_with("https://") {
+                anyhow::bail!(
+                    "providers.{}.base_url 必须以 http:// 或 https:// 开头",
+                    trimmed_id
+                );
+            }
         }
-        if self.llm.title_model.trim().is_empty() {
-            anyhow::bail!("llm.title_model 不能为空");
+
+        if !self.llm.model.trim().is_empty() {
+            let spec = ModelSpec::parse(&self.llm.model)?;
+            if resolve_provider(&spec.provider_id, &self.providers).is_none() {
+                anyhow::bail!(
+                    "llm.model 中的服务商 '{}' 未找到：请使用内置服务商或在 [providers.{}] 中定义",
+                    spec.provider_id,
+                    spec.provider_id
+                );
+            }
         }
+
+        if !self.llm.small_model.trim().is_empty() {
+            let spec = ModelSpec::parse(&self.llm.small_model)?;
+            if resolve_provider(&spec.provider_id, &self.providers).is_none() {
+                anyhow::bail!(
+                    "llm.small_model 中的服务商 '{}' 未找到：请使用内置服务商或在 [providers.{}] 中定义",
+                    spec.provider_id,
+                    spec.provider_id
+                );
+            }
+        }
+
         if !(0.0..=2.0).contains(&self.llm.temperature) {
             anyhow::bail!("llm.temperature 需在 0.0 ~ 2.0 范围内");
         }
@@ -630,28 +635,64 @@ impl Config {
 
         {
             let tbl = ensure_table(&mut doc, "llm");
-            set_val(tbl, "base_url", self.llm.base_url.as_str());
-            set_val(tbl, "api_key", self.llm.api_key.as_str());
-            set_val(tbl, "api_key_env", self.llm.api_key_env.as_str());
-            set_val(tbl, "title_model", self.llm.title_model.as_str());
-            set_val(tbl, "summary_model", self.llm.summary_model.as_str());
+            // Prune obsolete fields if saving over an older file
+            for old_key in [
+                "base_url",
+                "api_key",
+                "api_key_env",
+                "title_model",
+                "summary_model",
+                "extra_headers",
+            ] {
+                tbl.remove(old_key);
+            }
+            set_val(tbl, "model", self.llm.model.as_str());
+            set_val(tbl, "small_model", self.llm.small_model.as_str());
             set_val(
                 tbl,
                 "disable_title_thinking",
                 self.llm.disable_title_thinking,
             );
             set_val(tbl, "timeout_secs", self.llm.timeout_secs as i64);
-            // Round f32 cleanly to avoid `0.20000000298023224` float noise
             let temp_rounded = ((self.llm.temperature as f64) * 100.0).round() / 100.0;
             set_val(tbl, "temperature", temp_rounded);
             set_val(tbl, "language", self.llm.language.as_str());
-            if !self.llm.extra_headers.is_empty() {
-                let mut hdr_tbl = toml_edit::InlineTable::new();
-                for (k, v) in &self.llm.extra_headers {
-                    hdr_tbl.insert(k, Value::from(v.as_str()));
+        }
+
+        if self.providers.is_empty() {
+            doc.remove("providers");
+        } else {
+            let mut providers_tbl = Table::new();
+            providers_tbl.set_implicit(true);
+            for (id, p) in &self.providers {
+                let mut pt = Table::new();
+                if let Some(ref name) = p.name {
+                    if !name.trim().is_empty() {
+                        pt["name"] = toml_edit::value(name.trim());
+                    }
                 }
-                set_val(tbl, "extra_headers", Value::InlineTable(hdr_tbl));
+                if p.api != ProviderApi::OpenaiCompatible {
+                    pt["api"] = toml_edit::value(p.api.as_str());
+                }
+                if !p.base_url.trim().is_empty() {
+                    pt["base_url"] = toml_edit::value(p.base_url.trim());
+                }
+                if !p.env.is_empty() {
+                    set_str_array(&mut pt, "env", &p.env);
+                }
+                if !p.models.is_empty() {
+                    set_str_array(&mut pt, "models", &p.models);
+                }
+                if !p.extra_headers.is_empty() {
+                    let mut hdr = InlineTable::new();
+                    for (hk, hv) in &p.extra_headers {
+                        hdr.insert(hk, Value::from(hv.as_str()));
+                    }
+                    pt["extra_headers"] = Item::Value(Value::InlineTable(hdr));
+                }
+                providers_tbl.insert(id, Item::Table(pt));
             }
+            doc.insert("providers", Item::Table(providers_tbl));
         }
 
         {
@@ -774,13 +815,12 @@ impl Config {
             "title.show_status_icon" => self.title.show_status_icon = value.parse()?,
             "trigger.debounce_secs" => self.trigger.debounce_secs = value.parse()?,
             "trigger.min_commands" => self.trigger.min_commands = value.parse()?,
-            "llm.base_url" => self.llm.base_url = value.to_string(),
-            "llm.api_key" => self.llm.api_key = value.to_string(),
-            "llm.api_key_env" => self.llm.api_key_env = value.to_string(),
-            "llm.title_model" => self.llm.title_model = value.to_string(),
-            "llm.summary_model" => self.llm.summary_model = value.to_string(),
+            "llm.model" => self.llm.model = value.trim().to_string(),
+            "llm.small_model" => self.llm.small_model = value.trim().to_string(),
             "llm.disable_title_thinking" => self.llm.disable_title_thinking = value.parse()?,
-            "llm.language" => self.llm.language = value.to_string(),
+            "llm.language" => self.llm.language = value.trim().to_string(),
+            "llm.temperature" => self.llm.temperature = value.parse()?,
+            "llm.timeout_secs" => self.llm.timeout_secs = value.parse()?,
             "redaction.enabled" => self.redaction.enabled = value.parse()?,
             "redaction.consistent_placeholders" => {
                 self.redaction.consistent_placeholders = value.parse()?;
@@ -815,7 +855,7 @@ impl Config {
             }
             "daemon.max_log_size_mb" => self.daemon.max_log_size_mb = value.parse()?,
             _ => anyhow::bail!(
-                "Unsupported config key '{}'. Use `tbrief config` TUI or edit config.toml directly.",
+                "Unsupported config key '{}'. Use `tbrief model`, `tbrief auth`, `tbrief config` TUI, or edit config.toml.",
                 key
             ),
         }
@@ -824,7 +864,7 @@ impl Config {
 
     pub fn default_commented_toml() -> &'static str {
         r#"# termbrief (CLI: tbrief) 配置文件
-# 权限建议保持 0600 (tbrief config init 会自动设置)
+# 凭证独立存储于 ~/.local/share/termbrief/auth.json (运行 `tbrief auth` 一键绑定)
 
 [capture]
 # 终端内容采集模式:
@@ -866,16 +906,23 @@ max_l2_episodes = 50
 retention_days = 14
 
 [llm]
-# 支持任意 OpenAI 兼容接口 (OpenAI / DeepSeek / 通义千问 / SiliconFlow / OpenRouter / 本地 Ollama)
-base_url = "https://api.openai.com/v1"
-api_key = ""                    # 建议留空并通过环境变量注入
-api_key_env = "OPENAI_API_KEY"
-title_model = "gpt-4o-mini"     # 用于高频增量记忆与自动标题的快速轻量模型 (如 gpt-4o-mini / deepseek-flash)
-summary_model = ""              # 留空则复用 title_model；可配置更强模型用于 `tbrief sum`
-disable_title_thinking = true   # 高频标题与增量更新时自动关闭模型思考模式 (省 Token 且防 max_tokens 截断)
+# 推荐直接运行 `tbrief auth` 绑定服务商凭证，再运行 `tbrief model` 模糊搜索选模型。
+# 格式: "provider/model" (例如 "deepseek/deepseek-chat", "anthropic/claude-sonnet-4-5", "ollama/qwen2.5-coder:3b")
+# 留空 ("") 时会自动选用首个已配置凭证 (auth.json 或环境变量) 服务商的默认推荐模型
+model = ""
+small_model = ""                # 高频窗口标题与增量记忆轻量模型；留空自动跟随主模型
+disable_title_thinking = true   # 高频标题与增量更新时自动关闭混合推理思考模式 (省 Token 且防截断)
 timeout_secs = 25
 temperature = 0.2
 language = "zh-CN"
+
+# 自定义服务商或覆盖内置服务商网关地址示例 (内置主流服务商无需声明此段):
+# [providers.my-gateway]
+# name = "公司内网网关"
+# api = "openai-compatible"     # "openai-compatible" (默认) | "anthropic"
+# base_url = "https://llm.corp.example.com/v1"
+# env = ["CORP_LLM_API_KEY"]    # 可选环境变量名 (也可运行 `tbrief auth` 存入 auth.json)
+# models = ["qwen3-32b", "deepseek-v3"]
 
 [redaction]
 enabled = true
@@ -1004,7 +1051,7 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn test_save_preserving_comments_and_custom_rules() {
+    fn test_save_preserving_comments_and_custom_providers() {
         let dir = tempdir().unwrap();
         let cfg_path = dir.path().join("config.toml");
 
@@ -1014,8 +1061,19 @@ mod tests {
 
         let mut cfg = Config::load_file_only(&cfg_path).unwrap();
         cfg.capture.mode = CaptureMode::Pty;
-        cfg.llm.base_url = "https://api.deepseek.com/v1".into();
-        cfg.llm.title_model = "deepseek-chat".into();
+        cfg.llm.model = "my-gw/qwen3-32b".into();
+        cfg.llm.small_model = "deepseek/deepseek-chat".into();
+        cfg.providers.insert(
+            "my-gw".into(),
+            CustomProviderConfig {
+                name: Some("内网网关".into()),
+                api: ProviderApi::OpenaiCompatible,
+                base_url: "https://llm.corp.example.com/v1".into(),
+                env: vec!["CORP_LLM_KEY".into()],
+                models: vec!["qwen3-32b".into()],
+                extra_headers: BTreeMap::new(),
+            },
+        );
         cfg.redaction.redact_ips = true;
         cfg.redaction.custom_rules.push(CustomRedactionRule {
             name: "CORP_ID".into(),
@@ -1030,6 +1088,7 @@ mod tests {
         assert!(saved_raw.contains("# 终端内容采集模式:"));
         assert!(saved_raw.contains("# 中英文感知显示宽度上限"));
         assert!(saved_raw.contains("# User custom footer comment"));
+        assert!(saved_raw.contains("[providers.my-gw]"));
 
         let reloaded = Config::load_file_only(&cfg_path).unwrap();
         assert_eq!(reloaded, cfg);

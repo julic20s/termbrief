@@ -1,4 +1,10 @@
-use crate::config::LlmConfig;
+pub mod providers;
+
+use crate::auth::AuthStore;
+use crate::config::{Config, LlmConfig};
+use crate::llm::providers::{
+    resolve_active_targets, CustomProviderConfig, ProviderApi, ResolvedTarget,
+};
 use crate::memory::{CommandEvent, SessionRecord, SessionSnapshot, SessionStatus, WorkingMemory};
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
@@ -6,6 +12,7 @@ use regex::Regex;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -39,74 +46,96 @@ impl Default for L1TransitionResponse {
     }
 }
 
-#[derive(Debug, Serialize)]
-struct ChatMessage {
-    role: &'static str,
-    content: String,
+#[derive(Debug, Clone, Serialize)]
+pub struct ChatMessage {
+    pub role: &'static str,
+    pub content: String,
 }
 
 pub struct LlmClient {
     cfg: LlmConfig,
+    summary_target: ResolvedTarget,
+    title_target: ResolvedTarget,
     http: reqwest::Client,
     thinking_param_unsupported: AtomicBool,
 }
 
 impl LlmClient {
-    pub fn new(cfg: LlmConfig) -> Result<Self> {
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        for (k, v) in &cfg.extra_headers {
-            if let (Ok(hn), Ok(hv)) = (
-                HeaderName::from_bytes(k.as_bytes()),
-                HeaderValue::from_str(v),
-            ) {
-                headers.insert(hn, hv);
-            }
-        }
+    pub fn new(
+        cfg: LlmConfig,
+        custom_providers: &BTreeMap<String, CustomProviderConfig>,
+        auth: &AuthStore,
+    ) -> Result<Self> {
+        let (summary_target, title_target) =
+            resolve_active_targets(&cfg.model, &cfg.small_model, custom_providers, auth)?;
 
         let http = reqwest::Client::builder()
-            .default_headers(headers)
             .timeout(Duration::from_secs(cfg.timeout_secs.max(5)))
             .build()
             .context("Failed to initialize HTTP client")?;
 
         Ok(Self {
             cfg,
+            summary_target,
+            title_target,
             http,
             thinking_param_unsupported: AtomicBool::new(false),
         })
     }
 
+    pub fn from_config(cfg: &Config, auth: &AuthStore) -> Result<Self> {
+        Self::new(cfg.llm.clone(), &cfg.providers, auth)
+    }
+
+    pub fn summary_target(&self) -> &ResolvedTarget {
+        &self.summary_target
+    }
+
+    pub fn title_target(&self) -> &ResolvedTarget {
+        &self.title_target
+    }
+
     pub fn is_configured(&self) -> bool {
-        if self.cfg.resolve_api_key().is_some() {
-            return true;
-        }
-        let lower = self.cfg.base_url.to_ascii_lowercase();
-        lower.contains("localhost") || lower.contains("127.0.0.1")
+        self.summary_target.is_ready() || self.title_target.is_ready()
+    }
+
+    pub fn is_title_configured(&self) -> bool {
+        self.title_target.is_ready()
+    }
+
+    pub fn is_summary_configured(&self) -> bool {
+        self.summary_target.is_ready()
     }
 
     /// Send a lightweight probe request to verify endpoint, auth, and model availability.
-    /// Returns round-trip latency in milliseconds.
-    pub async fn probe_connection(&self) -> Result<u64> {
+    /// Returns `(round_trip_ms, verified_model_description)`.
+    pub async fn probe_connection(&self) -> Result<(u64, String)> {
         let start = std::time::Instant::now();
         let msgs = vec![ChatMessage {
             role: "user",
             content: "ping".to_string(),
         }];
-        let _ = self.chat_complete(&self.cfg.title_model, &msgs, 8).await?;
-        Ok(start.elapsed().as_millis() as u64)
-    }
+        let _ = self
+            .chat_complete(&self.summary_target, &msgs, 8, true)
+            .await?;
 
-    fn endpoint(&self) -> String {
-        format!(
-            "{}/chat/completions",
-            self.cfg.base_url.trim_end_matches('/')
-        )
-    }
-
-    fn auth_header(&self) -> Option<HeaderValue> {
-        let key = self.cfg.resolve_api_key()?;
-        HeaderValue::from_str(&format!("Bearer {}", key)).ok()
+        if self.title_target.full_spec() != self.summary_target.full_spec() {
+            let _ = self
+                .chat_complete(&self.title_target, &msgs, 8, true)
+                .await?;
+            let ms = start.elapsed().as_millis() as u64;
+            Ok((
+                ms,
+                format!(
+                    "{} + {}",
+                    self.summary_target.full_spec(),
+                    self.title_target.full_spec()
+                ),
+            ))
+        } else {
+            let ms = start.elapsed().as_millis() as u64;
+            Ok((ms, self.summary_target.full_spec()))
+        }
     }
 
     /// Perform O(1) incremental memory transition: `Prev L1 + Unsummarized L0 -> New L1 + Title + Optional L2 Archive`.
@@ -159,10 +188,10 @@ impl LlmClient {
             2048
         };
         let raw_reply = self
-            .chat_complete(&self.cfg.title_model, &messages, max_tokens)
+            .chat_complete(&self.title_target, &messages, max_tokens, true)
             .await?;
         let parsed = parse_l1_json(&raw_reply)
-            .with_context(|| format!("Failed to parse L1 JSON from model output: {}", raw_reply))?;
+            .with_context(|| format!("Failed to parse L1 JSON from model output: {raw_reply}"))?;
 
         Ok((parsed, user_payload))
     }
@@ -200,7 +229,7 @@ impl LlmClient {
         ];
 
         let reply = self
-            .chat_complete(&self.cfg.title_model, &messages, 60)
+            .chat_complete(&self.title_target, &messages, 60, true)
             .await?;
         Ok(strip_think_blocks(&reply)
             .trim()
@@ -259,12 +288,7 @@ impl LlmClient {
         ];
 
         let full_text = self
-            .chat_stream(
-                self.cfg.effective_summary_model(),
-                &messages,
-                1200,
-                &mut on_chunk,
-            )
+            .chat_stream(&self.summary_target, &messages, 1200, &mut on_chunk)
             .await?;
         Ok((full_text, user_payload))
     }
@@ -307,38 +331,43 @@ impl LlmClient {
                 content: user_payload,
             },
         ];
-        self.chat_stream(
-            self.cfg.effective_summary_model(),
-            &messages,
-            1000,
-            &mut on_chunk,
-        )
-        .await
+        self.chat_stream(&self.summary_target, &messages, 1000, &mut on_chunk)
+            .await
     }
 
     /// Determine provider-specific non-thinking parameter for lightweight title / L1 JSON requests.
-    /// Prevents hybrid reasoning models (such as `deepseek-flash`, `deepseek-v4-pro`, `qwen3`, `glm-4.5`)
-    /// from burning hundreds of CoT tokens or exhausting `max_tokens` before emitting JSON.
-    fn non_thinking_param(&self, model: &str) -> Option<(&'static str, Value)> {
+    fn non_thinking_param(&self, target: &ResolvedTarget) -> Option<(&'static str, Value)> {
         if !self.cfg.disable_title_thinking
+            || target.api != ProviderApi::OpenaiCompatible
             || self.thinking_param_unsupported.load(Ordering::Relaxed)
         {
             return None;
         }
 
-        let url = self.cfg.base_url.to_ascii_lowercase();
-        let m = model.trim().to_ascii_lowercase();
+        let url = target.base_url.to_ascii_lowercase();
+        let pid = target.provider_id.to_ascii_lowercase();
+        let m = target.model_id.trim().to_ascii_lowercase();
 
         // Dedicated reasoning-only models cannot disable thinking
-        if m.contains("deepseek-reasoner") || m == "r1" || m.contains("-r1") || m.contains("/r1") {
+        if m.contains("deepseek-reasoner")
+            || m == "r1"
+            || m.contains("-r1")
+            || m.contains("/r1")
+            || m.starts_with("qwq")
+            || m.starts_with("o1")
+            || m.starts_with("o3")
+            || m.starts_with("o4")
+        {
             return None;
         }
 
-        if url.contains("deepseek.com") || m.starts_with("deepseek-") {
+        if pid == "deepseek" || url.contains("deepseek.com") || m.starts_with("deepseek-") {
             return Some(("thinking", json!({ "type": "disabled" })));
         }
 
-        if url.contains("dashscope.aliyuncs.com")
+        if pid == "dashscope"
+            || pid == "siliconflow"
+            || url.contains("dashscope.aliyuncs.com")
             || url.contains("siliconflow.cn")
             || m.starts_with("qwen3")
             || m.contains("/qwen3")
@@ -346,23 +375,75 @@ impl LlmClient {
             return Some(("enable_thinking", json!(false)));
         }
 
-        if url.contains("bigmodel.cn") || m.starts_with("glm-4.5") || m.starts_with("glm-5") {
+        if pid == "zhipu"
+            || url.contains("bigmodel.cn")
+            || m.starts_with("glm-4.5")
+            || m.starts_with("glm-5")
+        {
             return Some(("thinking", json!({ "type": "disabled" })));
         }
 
-        if url.contains("openrouter.ai") {
+        if pid == "openrouter" || url.contains("openrouter.ai") {
             return Some(("reasoning", json!({ "enabled": false })));
         }
 
         None
     }
 
-    async fn send_chat_body(&self, body: &Value) -> Result<(reqwest::StatusCode, String)> {
-        let mut req = self.http.post(self.endpoint()).json(body);
-        if let Some(auth) = self.auth_header() {
-            req = req.header(AUTHORIZATION, auth);
+    fn build_headers(&self, target: &ResolvedTarget) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        for (k, v) in &target.extra_headers {
+            if let (Ok(hn), Ok(hv)) = (
+                HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(v),
+            ) {
+                headers.insert(hn, hv);
+            }
         }
-        let resp = req.send().await.context("LLM HTTP request failed")?;
+        match target.api {
+            ProviderApi::OpenaiCompatible => {
+                if let Some(ref key) = target.api_key {
+                    if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {}", key.trim())) {
+                        headers.insert(AUTHORIZATION, hv);
+                    }
+                }
+            }
+            ProviderApi::Anthropic => {
+                headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+                if let Some(ref key) = target.api_key {
+                    if let Ok(hv) = HeaderValue::from_str(key.trim()) {
+                        headers.insert("x-api-key", hv);
+                    }
+                }
+            }
+        }
+        headers
+    }
+
+    fn target_endpoint(target: &ResolvedTarget) -> String {
+        let base = target.base_url.trim().trim_end_matches('/');
+        match target.api {
+            ProviderApi::OpenaiCompatible => format!("{base}/chat/completions"),
+            ProviderApi::Anthropic => anthropic_messages_endpoint(base),
+        }
+    }
+
+    async fn send_json_body(
+        &self,
+        target: &ResolvedTarget,
+        body: &Value,
+    ) -> Result<(reqwest::StatusCode, String)> {
+        let url = Self::target_endpoint(target);
+        let headers = self.build_headers(target);
+        let resp = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .json(body)
+            .send()
+            .await
+            .with_context(|| format!("LLM HTTP request to {url} failed"))?;
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         Ok((status, text))
@@ -370,66 +451,90 @@ impl LlmClient {
 
     async fn chat_complete(
         &self,
-        model: &str,
+        target: &ResolvedTarget,
         messages: &[ChatMessage],
         max_tokens: u32,
+        is_title_task: bool,
     ) -> Result<String> {
-        if !self.is_configured() {
+        if !target.is_ready() {
             anyhow::bail!(
-                "LLM API key not configured (set ${} or run `tbrief config set llm.api_key ...`)",
-                self.cfg.api_key_env
+                "服务商 '{}' 尚未配置凭证 ({})",
+                target.provider_name,
+                target.credential_source.badge()
             );
         }
 
-        let base_body = json!({
-            "model": model,
-            "messages": messages,
-            "temperature": self.cfg.temperature,
-            "max_tokens": max_tokens,
-            "stream": false,
-        });
+        match target.api {
+            ProviderApi::OpenaiCompatible => {
+                let base_body = json!({
+                    "model": target.model_id,
+                    "messages": messages,
+                    "temperature": self.cfg.temperature,
+                    "max_tokens": max_tokens,
+                    "stream": false,
+                });
 
-        let mut body = base_body.clone();
-        let injected_key = if let Some((k, v)) = self.non_thinking_param(model) {
-            if let Some(obj) = body.as_object_mut() {
-                obj.insert(k.to_string(), v);
+                let mut body = base_body.clone();
+                let injected_key = if is_title_task {
+                    if let Some((k, v)) = self.non_thinking_param(target) {
+                        if let Some(obj) = body.as_object_mut() {
+                            obj.insert(k.to_string(), v);
+                        }
+                        Some(k)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let (mut status, mut text) = self.send_json_body(target, &body).await?;
+
+                // Automatic fallback if a strict OpenAI-compatible proxy rejects vendor thinking parameters
+                if status == reqwest::StatusCode::BAD_REQUEST && injected_key.is_some() {
+                    debug!(
+                        "LLM endpoint returned HTTP 400 with {:?}; retrying standard OpenAI payload",
+                        injected_key
+                    );
+                    self.thinking_param_unsupported
+                        .store(true, Ordering::Relaxed);
+                    let retry = self.send_json_body(target, &base_body).await?;
+                    status = retry.0;
+                    text = retry.1;
+                }
+
+                if !status.is_success() {
+                    anyhow::bail!("LLM API HTTP {}: {}", status, text);
+                }
+
+                let v: Value = serde_json::from_str(&text)
+                    .with_context(|| format!("Invalid JSON from LLM endpoint: {text}"))?;
+                let content = v["choices"][0]["message"]["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                Ok(content)
             }
-            Some(k)
-        } else {
-            None
-        };
-
-        let (mut status, mut text) = self.send_chat_body(&body).await?;
-
-        // Automatic fallback if a strict OpenAI-compatible proxy rejects vendor thinking parameters
-        if status == reqwest::StatusCode::BAD_REQUEST && injected_key.is_some() {
-            debug!(
-                "LLM endpoint returned HTTP 400 with {:?}; retrying standard OpenAI payload",
-                injected_key
-            );
-            self.thinking_param_unsupported
-                .store(true, Ordering::Relaxed);
-            let retry = self.send_chat_body(&base_body).await?;
-            status = retry.0;
-            text = retry.1;
+            ProviderApi::Anthropic => {
+                let body = build_anthropic_body(
+                    &target.model_id,
+                    messages,
+                    self.cfg.temperature,
+                    max_tokens,
+                    false,
+                );
+                let (status, text) = self.send_json_body(target, &body).await?;
+                if !status.is_success() {
+                    anyhow::bail!("Anthropic API HTTP {}: {}", status, text);
+                }
+                parse_anthropic_complete_response(&text)
+            }
         }
-
-        if !status.is_success() {
-            anyhow::bail!("LLM API HTTP {}: {}", status, text);
-        }
-
-        let v: Value = serde_json::from_str(&text)
-            .with_context(|| format!("Invalid JSON from LLM endpoint: {}", text))?;
-        let content = v["choices"][0]["message"]["content"]
-            .as_str()
-            .unwrap_or("")
-            .to_string();
-        Ok(content)
     }
 
     async fn chat_stream<F>(
         &self,
-        model: &str,
+        target: &ResolvedTarget,
         messages: &[ChatMessage],
         max_tokens: u32,
         on_chunk: &mut F,
@@ -437,27 +542,42 @@ impl LlmClient {
     where
         F: FnMut(&str),
     {
-        if !self.is_configured() {
+        if !target.is_ready() {
             anyhow::bail!(
-                "LLM API key not configured (set ${} or run `tbrief config set llm.api_key ...`)",
-                self.cfg.api_key_env
+                "服务商 '{}' 尚未配置凭证 ({})",
+                target.provider_name,
+                target.credential_source.badge()
             );
         }
 
-        let body = json!({
-            "model": model,
-            "messages": messages,
-            "temperature": self.cfg.temperature,
-            "max_tokens": max_tokens,
-            "stream": true,
-        });
+        let body = match target.api {
+            ProviderApi::OpenaiCompatible => json!({
+                "model": target.model_id,
+                "messages": messages,
+                "temperature": self.cfg.temperature,
+                "max_tokens": max_tokens,
+                "stream": true,
+            }),
+            ProviderApi::Anthropic => build_anthropic_body(
+                &target.model_id,
+                messages,
+                self.cfg.temperature,
+                max_tokens,
+                true,
+            ),
+        };
 
-        let mut req = self.http.post(self.endpoint()).json(&body);
-        if let Some(auth) = self.auth_header() {
-            req = req.header(AUTHORIZATION, auth);
-        }
+        let url = Self::target_endpoint(target);
+        let headers = self.build_headers(target);
+        let resp = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .json(&body)
+            .send()
+            .await
+            .with_context(|| format!("LLM stream request to {url} failed"))?;
 
-        let resp = req.send().await.context("LLM stream request failed")?;
         let status = resp.status();
         if !status.is_success() {
             let err_body = resp.text().await.unwrap_or_default();
@@ -471,14 +591,19 @@ impl LlmClient {
             .unwrap_or("")
             .to_ascii_lowercase();
 
-        // Non-SSE JSON fallback if an OpenAI-compatible proxy ignores `stream: true`
+        // Non-SSE JSON fallback if a reverse proxy ignores `stream: true`
         if !content_type.contains("event-stream") && content_type.contains("json") {
             let text = resp.text().await?;
-            let v: Value = serde_json::from_str(&text)?;
-            let full = v["choices"][0]["message"]["content"]
-                .as_str()
-                .unwrap_or("")
-                .to_string();
+            let full = match target.api {
+                ProviderApi::OpenaiCompatible => {
+                    let v: Value = serde_json::from_str(&text)?;
+                    v["choices"][0]["message"]["content"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string()
+                }
+                ProviderApi::Anthropic => parse_anthropic_complete_response(&text)?,
+            };
             on_chunk(&full);
             return Ok(full);
         }
@@ -495,19 +620,32 @@ impl LlmClient {
                 let line = buffer[..newline_pos].trim().to_string();
                 buffer.drain(..=newline_pos);
 
-                if line.is_empty() || line.starts_with(':') {
+                if line.is_empty() || line.starts_with(':') || line.starts_with("event:") {
                     continue;
                 }
                 if let Some(data) = line.strip_prefix("data:") {
                     let payload = data.trim();
-                    if payload == "[DONE]" {
-                        return Ok(full_output);
-                    }
-                    if let Ok(v) = serde_json::from_str::<Value>(payload) {
-                        if let Some(delta) = v["choices"][0]["delta"]["content"].as_str() {
-                            if !delta.is_empty() {
-                                on_chunk(delta);
-                                full_output.push_str(delta);
+                    match target.api {
+                        ProviderApi::OpenaiCompatible => {
+                            if payload == "[DONE]" {
+                                return Ok(full_output);
+                            }
+                            if let Ok(v) = serde_json::from_str::<Value>(payload) {
+                                if let Some(delta) = v["choices"][0]["delta"]["content"].as_str() {
+                                    if !delta.is_empty() {
+                                        on_chunk(delta);
+                                        full_output.push_str(delta);
+                                    }
+                                }
+                            }
+                        }
+                        ProviderApi::Anthropic => {
+                            if let Some(done) =
+                                parse_anthropic_sse_data(payload, on_chunk, &mut full_output)?
+                            {
+                                if done {
+                                    return Ok(full_output);
+                                }
                             }
                         }
                     }
@@ -516,6 +654,120 @@ impl LlmClient {
         }
 
         Ok(full_output)
+    }
+}
+
+pub fn anthropic_messages_endpoint(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.ends_with("/messages") {
+        trimmed.to_owned()
+    } else if trimmed.ends_with("/v1") {
+        format!("{trimmed}/messages")
+    } else {
+        format!("{trimmed}/v1/messages")
+    }
+}
+
+pub fn build_anthropic_body(
+    model_id: &str,
+    messages: &[ChatMessage],
+    temperature: f32,
+    max_tokens: u32,
+    stream: bool,
+) -> Value {
+    let mut system_parts = Vec::new();
+    let mut user_msgs = Vec::new();
+
+    for m in messages {
+        if m.role == "system" {
+            if !m.content.trim().is_empty() {
+                system_parts.push(m.content.as_str());
+            }
+        } else {
+            user_msgs.push(json!({
+                "role": m.role,
+                "content": m.content,
+            }));
+        }
+    }
+
+    let clamped_temp = ((temperature.clamp(0.0, 1.0) as f64) * 100.0).round() / 100.0;
+    let mut body = json!({
+        "model": model_id,
+        "messages": user_msgs,
+        "max_tokens": max_tokens,
+        "temperature": clamped_temp,
+        "stream": stream,
+    });
+
+    if !system_parts.is_empty() {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert(
+                "system".to_owned(),
+                Value::String(system_parts.join("\n\n")),
+            );
+        }
+    }
+
+    body
+}
+
+pub fn parse_anthropic_complete_response(raw: &str) -> Result<String> {
+    let v: Value = serde_json::from_str(raw)
+        .with_context(|| format!("Invalid JSON from Anthropic endpoint: {raw}"))?;
+    let mut out = String::new();
+    if let Some(blocks) = v.get("content").and_then(Value::as_array) {
+        for block in blocks {
+            if block.get("type").and_then(Value::as_str) == Some("text") {
+                if let Some(t) = block.get("text").and_then(Value::as_str) {
+                    out.push_str(t);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Process a single `data:` line from Anthropic Messages SSE.
+/// Returns `Ok(Some(true))` when `message_stop` is reached.
+pub fn parse_anthropic_sse_data<F>(
+    payload: &str,
+    on_chunk: &mut F,
+    full_output: &mut String,
+) -> Result<Option<bool>>
+where
+    F: FnMut(&str),
+{
+    if payload == "[DONE]" {
+        return Ok(Some(true));
+    }
+    let Ok(v) = serde_json::from_str::<Value>(payload) else {
+        return Ok(None);
+    };
+    match v.get("type").and_then(Value::as_str) {
+        Some("content_block_delta") => {
+            if let Some(delta_text) = v
+                .get("delta")
+                .and_then(|d| d.get("text"))
+                .and_then(Value::as_str)
+            {
+                if !delta_text.is_empty() {
+                    on_chunk(delta_text);
+                    full_output.push_str(delta_text);
+                }
+            }
+            Ok(Some(false))
+        }
+        Some("message_stop") => Ok(Some(true)),
+        Some("error") => {
+            let msg = v
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or(payload);
+            anyhow::bail!("Anthropic stream error: {msg}");
+        }
+        _ => Ok(Some(false)),
     }
 }
 
@@ -537,7 +789,7 @@ pub fn build_incremental_user_payload(
             .git_branch
             .as_deref()
             .filter(|b| !b.is_empty())
-            .map(|b| format!(" [git:{}]", b))
+            .map(|b| format!(" [git:{b}]"))
             .unwrap_or_default();
 
         out.push_str(&format!(
@@ -585,7 +837,7 @@ pub fn build_full_summary_payload(
         for ev in &snapshot.recent_l0 {
             let code_str = ev
                 .exit_code
-                .map(|c| format!("exit={}", c))
+                .map(|c| format!("exit={c}"))
                 .unwrap_or_else(|| "RUNNING".into());
             out.push_str(&format!(
                 "[cwd={}] ({}) $ {}\n",
@@ -680,7 +932,7 @@ pub fn heuristic_fallback_l1(
     };
 
     L1TransitionResponse {
-        window_title: format!("{}: {}", proj, first_word),
+        window_title: format!("{proj}: {first_word}"),
         current_goal: format!("在 {} 执行 `{}`", last.cwd, last.command),
         workspace: last.cwd.clone(),
         status,
@@ -729,38 +981,106 @@ mod tests {
     }
 
     #[test]
-    fn test_non_thinking_param_for_deepseek_flash_and_providers() {
-        let mut cfg = LlmConfig {
-            base_url: "https://api.deepseek.com/v1".into(),
-            title_model: "deepseek-flash".into(),
+    fn test_non_thinking_param_across_providers() {
+        let auth = AuthStore::default();
+        let custom = BTreeMap::new();
+
+        let cfg = LlmConfig {
+            model: "deepseek/deepseek-chat".into(),
             disable_title_thinking: true,
             ..LlmConfig::default()
         };
-        let client = LlmClient::new(cfg.clone()).unwrap();
+        let client = LlmClient::new(cfg, &custom, &auth).unwrap();
         assert_eq!(
-            client.non_thinking_param("deepseek-flash"),
+            client.non_thinking_param(client.title_target()),
             Some(("thinking", json!({ "type": "disabled" })))
         );
-        // Dedicated reasoner should not inject disabled thinking
-        assert_eq!(client.non_thinking_param("deepseek-reasoner"), None);
 
-        // DashScope Qwen hybrid thinking
-        cfg.base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1".into();
-        let qwen_client = LlmClient::new(cfg.clone()).unwrap();
+        let reasoner_cfg = LlmConfig {
+            model: "deepseek/deepseek-reasoner".into(),
+            disable_title_thinking: true,
+            ..LlmConfig::default()
+        };
+        let r_client = LlmClient::new(reasoner_cfg, &custom, &auth).unwrap();
+        assert_eq!(r_client.non_thinking_param(r_client.title_target()), None);
+
+        let qwen_cfg = LlmConfig {
+            model: "dashscope/qwen3-8b".into(),
+            disable_title_thinking: true,
+            ..LlmConfig::default()
+        };
+        let q_client = LlmClient::new(qwen_cfg, &custom, &auth).unwrap();
         assert_eq!(
-            qwen_client.non_thinking_param("qwen3-8b"),
+            q_client.non_thinking_param(q_client.title_target()),
             Some(("enable_thinking", json!(false)))
         );
 
-        // Standard OpenAI gpt-4o-mini should stay clean
-        cfg.base_url = "https://api.openai.com/v1".into();
-        let oai_client = LlmClient::new(cfg.clone()).unwrap();
-        assert_eq!(oai_client.non_thinking_param("gpt-4o-mini"), None);
+        let anth_cfg = LlmConfig {
+            model: "anthropic/claude-haiku-4-5".into(),
+            disable_title_thinking: true,
+            ..LlmConfig::default()
+        };
+        let a_client = LlmClient::new(anth_cfg, &custom, &auth).unwrap();
+        assert_eq!(a_client.non_thinking_param(a_client.title_target()), None);
+    }
 
-        // Explicitly opting out disables injection
-        cfg.base_url = "https://api.deepseek.com".into();
-        cfg.disable_title_thinking = false;
-        let disabled_client = LlmClient::new(cfg).unwrap();
-        assert_eq!(disabled_client.non_thinking_param("deepseek-flash"), None);
+    #[test]
+    fn test_anthropic_payload_and_sse_parsing() {
+        assert_eq!(
+            anthropic_messages_endpoint("https://api.anthropic.com/v1/"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            anthropic_messages_endpoint("https://api.anthropic.com"),
+            "https://api.anthropic.com/v1/messages"
+        );
+
+        let msgs = vec![
+            ChatMessage {
+                role: "system",
+                content: "You are concise.".into(),
+            },
+            ChatMessage {
+                role: "user",
+                content: "Summarize terminal.".into(),
+            },
+        ];
+        let body = build_anthropic_body("claude-sonnet-4-5", &msgs, 1.5, 512, true);
+        assert_eq!(body["system"], "You are concise.");
+        assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(body["temperature"], 1.0);
+        assert_eq!(body["stream"], true);
+
+        let complete_raw = r#"{
+            "id": "msg_01",
+            "type": "message",
+            "content": [
+                {"type": "thinking", "thinking": "..."},
+                {"type": "text", "text": "窗口总结结果"}
+            ]
+        }"#;
+        assert_eq!(
+            parse_anthropic_complete_response(complete_raw).unwrap(),
+            "窗口总结结果"
+        );
+
+        let mut chunks = Vec::new();
+        let mut full = String::new();
+        let step1 = parse_anthropic_sse_data(
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"你好"}}"#,
+            &mut |c| chunks.push(c.to_owned()),
+            &mut full,
+        )
+        .unwrap();
+        assert_eq!(step1, Some(false));
+        let step2 = parse_anthropic_sse_data(
+            r#"{"type":"message_stop"}"#,
+            &mut |c| chunks.push(c.to_owned()),
+            &mut full,
+        )
+        .unwrap();
+        assert_eq!(step2, Some(true));
+        assert_eq!(full, "你好");
+        assert_eq!(chunks, vec!["你好"]);
     }
 }

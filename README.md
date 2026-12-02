@@ -52,7 +52,45 @@ VS Code 默认将终端标签页标题固定为进程名（`"${process}"`，即�
 
 ---
 
-## 2. 交互式配置中心 TUI 与自动热更新 (`~/.config/termbrief/config.toml`)
+## 2. 极简模型接入与交互式配置中心
+
+参考 OpenCode 的极简体验，`termbrief` 将**服务商凭证**独立存储在 `~/.local/share/termbrief/auth.json`（`0600` 权限），切换服务商与模型不再互相覆盖，且支持环境变量零配置自动识别。
+
+### 2.1 两步接入模型（`tbrief auth` + `tbrief model`）
+
+内置支持 **DeepSeek / OpenAI / Anthropic (`/v1/messages` 原生协议) / 通义千问 (DashScope) / OpenRouter / SiliconFlow / Google Gemini / 智谱 GLM / Kimi / 火山豆包 / Groq / 本地 Ollama & LM Studio** 等主流服务商：
+
+```bash
+# 方式 A：交互式向导一键绑定 API Key（或添加自定义网关）
+tbrief auth          # 别名: tbrief connect
+
+# 交互式模糊搜索切换模型（自动合并内置精选目录与在线 GET /models 动态列表）
+tbrief model         # 别名: tbrief models
+
+# 方式 B：零配置环境变量识别（若已在 .zshrc 中 export 对应变量，无需额外配置即可自动启用！）
+export DEEPSEEK_API_KEY="sk-..."   # 或 ANTHROPIC_API_KEY / OPENAI_API_KEY / DASHSCOPE_API_KEY 等
+
+# 命令行直接指定主模型或轻量标题模型（格式: provider/model）
+tbrief model deepseek/deepseek-chat
+tbrief model --small anthropic/claude-haiku-4-5   # 可选：单独指定高频窗口标题轻量模型
+```
+
+如需接入企业内网网关、OneAPI 或本地 vLLM，可在 `tbrief auth` 向导中选择 **“+ 新增自定义服务商”**，或在 `~/.config/termbrief/config.toml` 中添加：
+
+```toml
+[llm]
+model = "my-gateway/qwen3-32b"
+small_model = ""                  # 留空自动跟随主模型
+
+[providers.my-gateway]
+name = "公司内网网关"
+api = "openai-compatible"         # "openai-compatible" (默认) | "anthropic"
+base_url = "https://llm.corp.example.com/v1"
+env = ["CORP_LLM_API_KEY"]        # 或运行 `tbrief auth login my-gateway --key ...` 存入 auth.json
+models = ["qwen3-32b", "deepseek-v3"]
+```
+
+### 2.2 全屏交互式配置中心 TUI (`~/.config/termbrief/config.toml`)
 
 直接运行以下命令即可打开全屏交互式配置工作台（支持保留注释写回与守护进程实时热同步）：
 
@@ -61,33 +99,15 @@ tbrief config      # 或 tbrief tui / tbrief ui
 ```
 
 TUI 包含五个核心工作页签（按 `1-5` 或 `Tab` 切换，`Ctrl+S` 保存）：
-- **`[1] 模型与API`**：左右键一键切换 OpenAI / DeepSeek / 通义千问 / SiliconFlow / OpenRouter / 本地 Ollama 预设，按 **`t`** 键实时发起连通性测速。
+- **`[1] 模型与API`**：按 `c` 弹窗管理多服务商密钥与自定义网关，回车模糊搜索切换 `model` / `small_model`，按 **`t`** 键实时发起连通性测速。
 - **`[2] 采集与触发`**：可视化切换 `auto` / `pty` / `multiplexer` / `telemetry` 四种采集模式、防抖秒数与记忆保留策略。
 - **`[3] 窗口标题`**：自定义状态图标与中英文截断宽度，右侧实时预览 4 种运行状态下的终端 Tab 标题效果。
 - **`[4] 隐私与脱敏`**：管理内置脱敏开关，支持通过弹窗新增/编辑/删除**自定义脱敏正则规则**（实时校验正则语法）、白名单与零采集命令。
 - **`[5] 实时脱敏沙盒`**：输入任意命令或日志，按键级实时对比当前草稿配置的脱敏输出效果。
 
-> **守护进程自动热更新**：除了通过 TUI 保存，当你使用 `vim` / VS Code 等外部编辑器直接修改并保存 `~/.config/termbrief/config.toml` 时，后台 `tbriefd` 会通过父目录文件监听自动在 `300ms` 内完成防抖校验并无感热加载；若不慎写入语法错误，守护进程会自动保留上一份有效配置并在 `tbrief status` 与 TUI 状态栏给出告警提示。
+> **守护进程双重热更新**：无论是修改 `~/.config/termbrief/config.toml` 还是更新 `~/.local/share/termbrief/auth.json`，后台 `tbriefd` 均会在 `300ms` 内自动防抖校验并无感热重载；若不慎写入语法错误，守护进程会自动保留上一份有效配置并在 `tbrief status` 与 TUI 状态栏给出告警提示。
 
-此外，你也可以在脚本中通过 `tbrief config set` 快速修改配置项：
-
-### 2.1 OpenAI 兼容 API 设置
-
-```bash
-# 示例 1：使用 OpenAI (默认读取 $OPENAI_API_KEY)
-export OPENAI_API_KEY="sk-..."
-
-# 示例 2：切换为 DeepSeek (标题接口会自动关闭思考模式以节省 Token)
-tbrief config set llm.base_url "https://api.deepseek.com/v1"
-tbrief config set llm.api_key_env "DEEPSEEK_API_KEY"
-tbrief config set llm.title_model "deepseek-flash"
-
-# 示例 3：切换为本地 Ollama (零数据出网)
-tbrief config set llm.base_url "http://127.0.0.1:11434/v1"
-tbrief config set llm.title_model "qwen2.5-coder:3b"
-```
-
-### 2.2 窗口输出采集模式设置 (`capture.mode`)
+### 2.3 窗口输出采集模式设置 (`capture.mode`)
 
 支持 4 种模式按需切换：
 
@@ -107,7 +127,7 @@ tbrief config set capture.mode telemetry
 
 > 在 `auto` 模式下，你也可以随时在当前窗口手动执行 `tbrief wrap` 临时进入完整输出捕获子会话。
 
-### 2.3 自定义脱敏规则 (`[redaction]`)
+### 2.4 自定义脱敏规则 (`[redaction]`)
 
 支持通过命令行开关或编辑 `~/.config/termbrief/config.toml` 自定义：
 
@@ -152,7 +172,9 @@ tbrief inspect
 | 命令 / 快捷键 | 说明 |
 | :--- | :--- |
 | `tbrief` 或 `tbr` 或 `tbrief sum` | 流式总结**当前终端窗口**的目标、时间线、关键问题与后续建议 |
-| `tbrief config` 或 `tbrief tui` | 打开**全屏交互式配置工作台**（服务商预设、连通测速、脱敏规则与沙盒预览） |
+| `tbrief auth` 或 `tbrief connect` | **连接服务商 / 管理密钥**（交互式绑定内置服务商或自定义网关，支持 `list` / `logout`） |
+| `tbrief model` 或 `tbrief models` | **模糊搜索选模型**（合并在线 `/models` 动态探测，或直接 `tbrief model provider/model`） |
+| `tbrief config` 或 `tbrief tui` | 打开**全屏交互式配置工作台**（服务商连接、连通测速、脱敏规则与沙盒预览） |
 | `Alt + s` (Zsh 快捷键) | 即使当前命令行敲了一半命令，直接弹出窗口总结并在结束后恢复输入缓冲区 |
 | `tbrief sum --all` | **全局盘点**当前机器上所有活跃终端窗口各自正在进行的任务 |
 | `tbrief sum -q "刚才哪个测试挂了"` | 基于当前窗口的三层增量记忆直接提问 |

@@ -1,3 +1,7 @@
+use crate::auth::mask_api_key;
+use crate::llm::providers::{
+    pad_display_width, resolve_provider_credential, CredentialSource, ModelSpec,
+};
 use crate::memory::SessionStatus;
 use crate::terminal::format_window_title;
 use crate::tui::state::{
@@ -52,6 +56,53 @@ pub fn draw(f: &mut Frame<'_>, state: &TuiState) {
             *cursor,
             *secret && !*reveal_secret,
             *secret,
+            error.as_deref(),
+        ),
+        ModalState::ConnectProvider {
+            search,
+            cursor,
+            selected,
+        } => draw_connect_provider_modal(f, state, search, *cursor, *selected),
+        ModalState::EnterProviderKey {
+            provider,
+            buf,
+            cursor,
+            reveal,
+            error,
+        } => draw_enter_provider_key_modal(f, provider, buf, *cursor, *reveal, error.as_deref()),
+        ModalState::AddCustomProvider {
+            field,
+            id,
+            name,
+            api,
+            base_url,
+            key,
+            reveal,
+            error,
+        } => draw_add_custom_provider_modal(
+            f,
+            *field,
+            id,
+            name,
+            *api,
+            base_url,
+            key,
+            *reveal,
+            error.as_deref(),
+        ),
+        ModalState::SelectModel {
+            for_small,
+            query,
+            cursor,
+            selected,
+            error,
+        } => draw_select_model_modal(
+            f,
+            state,
+            *for_small,
+            query,
+            *cursor,
+            *selected,
             error.as_deref(),
         ),
         ModalState::EditCustomRule {
@@ -157,40 +208,59 @@ fn draw_llm_tab(f: &mut Frame<'_>, state: &TuiState, area: Rect) {
         .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
         .split(area);
 
-    let masked_key = if state.draft.llm.api_key.is_empty() {
-        "(留空，推荐读取环境变量)".to_string()
+    let providers = state.all_providers();
+    let ready_providers: Vec<String> = providers
+        .iter()
+        .filter_map(|p| {
+            let (_, src) = resolve_provider_credential(p, &state.auth, false);
+            let is_ready = if p.is_builtin && p.keyless_local {
+                state.auth.get_api_key(&p.id).is_some() || state.draft.providers.contains_key(&p.id)
+            } else {
+                src.is_ready()
+            };
+            if is_ready {
+                Some(p.id.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let resolved = state.resolved_targets();
+    let primary_disp = if state.draft.llm.model.trim().is_empty() {
+        if let Some((ref sum_t, _)) = resolved {
+            format!("(自动: {})", sum_t.full_spec())
+        } else {
+            "(自动匹配)".to_string()
+        }
+    } else {
+        state.draft.llm.model.clone()
+    };
+
+    let small_disp = if state.draft.llm.small_model.trim().is_empty() {
+        if let Some((_, ref title_t)) = resolved {
+            format!("(跟随: {})", title_t.full_spec())
+        } else {
+            "(跟随主模型)".to_string()
+        }
+    } else {
+        state.draft.llm.small_model.clone()
+    };
+
+    let connect_disp = if ready_providers.is_empty() {
+        "尚未连接 (回车绑定密钥)".to_string()
     } else {
         format!(
-            "•••••••• ({} chars)",
-            state.draft.llm.api_key.chars().count()
+            "已就绪 {} 个 ({})",
+            ready_providers.len(),
+            ready_providers.join(", ")
         )
-    };
-    let summary_model_disp = if state.draft.llm.summary_model.trim().is_empty() {
-        format!("(复用 {})", state.draft.llm.title_model)
-    } else {
-        state.draft.llm.summary_model.clone()
     };
 
     let rows = vec![
-        (
-            "服务商快速预设",
-            format!("◀ {} ▶", state.current_preset().label()),
-        ),
-        ("接口地址 (base_url)", state.draft.llm.base_url.clone()),
-        (
-            "密钥环境变量 (api_key_env)",
-            if state.draft.llm.api_key_env.is_empty() {
-                "(无)".into()
-            } else {
-                state.draft.llm.api_key_env.clone()
-            },
-        ),
-        ("直填密钥 (api_key)", masked_key),
-        (
-            "标题模型 (title_model)",
-            state.draft.llm.title_model.clone(),
-        ),
-        ("总结模型 (summary_model)", summary_model_disp),
+        ("连接服务商 / 管理密钥 [c]", connect_disp),
+        ("主模型 (llm.model)", primary_disp),
+        ("轻量标题模型 (llm.small_model)", small_disp),
         (
             "标题接口关闭思考模式",
             bool_badge(state.draft.llm.disable_title_thinking),
@@ -209,63 +279,69 @@ fn draw_llm_tab(f: &mut Frame<'_>, state: &TuiState, area: Rect) {
         ),
     ];
 
-    render_kv_list(f, " 模型与接口设置 ", &rows, state.llm_idx, true, cols[0]);
+    render_kv_list(f, " 模型与服务商设置 ", &rows, state.llm_idx, true, cols[0]);
 
-    // Right pane: Env readiness + Live connectivity test result + field tips
-    let env_name = state.draft.llm.api_key_env.trim();
-    let env_ready = !env_name.is_empty()
-        && std::env::var(env_name)
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty());
-
-    let key_status_line = if !state.draft.llm.api_key.trim().is_empty() {
-        Line::from(Span::styled(
-            "✓ 已配置直填 API Key (将以 0600 权限保存)",
-            Style::default().fg(Color::Green),
-        ))
-    } else if env_ready {
-        Line::from(Span::styled(
-            format!("✓ 环境变量 ${} 已在当前终端就绪", env_name),
-            Style::default().fg(Color::Green),
-        ))
-    } else if state.draft.llm.base_url.contains("127.0.0.1")
-        || state.draft.llm.base_url.contains("localhost")
-    {
-        Line::from(Span::styled(
-            "✓ 本地服务端点，无需 API Key",
-            Style::default().fg(Color::Green),
-        ))
-    } else {
-        Line::from(Span::styled(
-            format!(
-                "⚠ 当前环境尚未检测到 ${} (可在 .zshrc 中 export 或直填密钥)",
-                if env_name.is_empty() {
-                    "API_KEY"
-                } else {
-                    env_name
-                }
+    let (route_line_1, route_line_2, key_status_line) = if let Some((sum_t, title_t)) = resolved {
+        let r1 = Line::from(vec![
+            Span::styled("总结路由: ", Style::default().fg(Color::Gray)),
+            Span::styled(
+                sum_t.full_spec(),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Style::default().fg(Color::Yellow),
-        ))
+            Span::styled(
+                format!(" ({})", sum_t.api.as_str()),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]);
+        let r2 = Line::from(vec![
+            Span::styled("标题路由: ", Style::default().fg(Color::Gray)),
+            Span::styled(title_t.full_spec(), Style::default().fg(Color::Yellow)),
+        ]);
+        let ks = if sum_t.is_ready() {
+            Line::from(Span::styled(
+                sum_t.credential_source.badge(),
+                Style::default().fg(Color::Green),
+            ))
+        } else {
+            Line::from(Span::styled(
+                format!(
+                    "⚠ {} — 按 [c] 一键绑定密钥",
+                    sum_t.credential_source.badge()
+                ),
+                Style::default().fg(Color::Yellow),
+            ))
+        };
+        (r1, r2, ks)
+    } else {
+        (
+            Line::from(Span::styled(
+                "✗ 当前模型格式无效，请回车重新选择模型",
+                Style::default().fg(Color::Red),
+            )),
+            Line::from(""),
+            Line::from(""),
+        )
     };
 
     let probe_line = match &state.probe {
         ProbeStatus::Idle => Line::from(Span::styled(
-            "按 [t] 键使用当前表单配置发起实时连通性测速",
+            "按 [t] 键使用当前配置发起实时连通性测速",
             Style::default().fg(Color::Gray),
         )),
         ProbeStatus::Testing => Line::from(Span::styled(
             "⏳ 正在请求模型接口验证连通性...",
             Style::default().fg(Color::Yellow),
         )),
-        ProbeStatus::Success(ms) => Line::from(Span::styled(
-            format!("🟢 接口连通正常! 响应耗时: {} ms", ms),
+        ProbeStatus::Success { ms, spec } => Line::from(Span::styled(
+            format!("🟢 接口连通正常 ({spec})! 耗时: {ms} ms"),
             Style::default()
                 .fg(Color::Green)
                 .add_modifier(Modifier::BOLD),
         )),
         ProbeStatus::Failed(err) => Line::from(Span::styled(
-            format!("🔴 连接失败: {}", err),
+            format!("🔴 连接失败: {err}"),
             Style::default().fg(Color::Red),
         )),
     };
@@ -274,9 +350,11 @@ fn draw_llm_tab(f: &mut Frame<'_>, state: &TuiState, area: Rect) {
 
     let mut right_lines = vec![
         Line::from(Span::styled(
-            "密钥状态检查",
+            "生效路由与凭证状态",
             Style::default().add_modifier(Modifier::BOLD),
         )),
+        route_line_1,
+        route_line_2,
         key_status_line,
         Line::from(""),
         Line::from(Span::styled(
@@ -731,7 +809,10 @@ fn render_kv_list(
                 Style::default()
             };
             let line = Line::from(vec![
-                Span::styled(format!("{}{:<30} ", prefix, label), style),
+                Span::styled(
+                    format!("{}{} ", prefix, pad_display_width(label, 32)),
+                    style,
+                ),
                 Span::styled(
                     val.clone(),
                     if active {
@@ -939,6 +1020,401 @@ fn draw_custom_rule_modal(
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
+fn draw_connect_provider_modal(
+    f: &mut Frame<'_>,
+    state: &TuiState,
+    search: &str,
+    cursor: usize,
+    selected: usize,
+) {
+    let area = centered_rect(76, 22, f.area());
+    f.render_widget(Clear, area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(10),
+            Constraint::Length(3),
+        ])
+        .split(area);
+
+    let b: String = search.chars().take(cursor).collect();
+    let c: String = search
+        .chars()
+        .nth(cursor)
+        .map(|ch| ch.to_string())
+        .unwrap_or_else(|| " ".to_owned());
+    let a: String = search.chars().skip(cursor + 1).collect();
+    let search_line = Line::from(vec![
+        Span::styled(" 🔍 筛选服务商: ", Style::default().fg(Color::Cyan)),
+        Span::styled(b, Style::default().fg(Color::White)),
+        Span::styled(c, Style::default().fg(Color::Black).bg(Color::Cyan)),
+        Span::styled(a, Style::default().fg(Color::White)),
+    ]);
+    f.render_widget(
+        Paragraph::new(search_line).block(
+            Block::default()
+                .title(" 连接服务商 / 管理 auth.json 密钥 ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan)),
+        ),
+        chunks[0],
+    );
+
+    let providers = state.all_providers();
+    let filtered = state.filtered_provider_indices(search);
+    let mut items: Vec<ListItem<'_>> = Vec::with_capacity(filtered.len() + 1);
+
+    for (row_idx, &prov_idx) in filtered.iter().enumerate() {
+        let p = &providers[prov_idx];
+        let active = row_idx == selected;
+        let (_, src) = resolve_provider_credential(p, &state.auth, false);
+        let status = match src {
+            CredentialSource::AuthFile => {
+                let m = state
+                    .auth
+                    .get_api_key(&p.id)
+                    .map(mask_api_key)
+                    .unwrap_or_default();
+                format!("✓ auth.json ({m})")
+            }
+            CredentialSource::EnvVar(v) => format!("✓ 环境变量 (${v})"),
+            CredentialSource::LocalKeyless => "⚡ 本地免密端点 (回车一键启用)".to_owned(),
+            CredentialSource::Missing {
+                suggested_env: Some(ev),
+            } => format!("○ 未连接 (支持 ${ev})"),
+            CredentialSource::Missing {
+                suggested_env: None,
+            } => "○ 未连接".to_owned(),
+        };
+        let text = format!("{:<14} {} {}", p.id, pad_display_width(&p.name, 24), status);
+        items.push(styled_list_item(text, active));
+    }
+
+    items.push(styled_list_item(
+        "+ 新增自定义服务商 (OpenAI 兼容网关 / Anthropic 代理)".to_owned(),
+        selected == filtered.len(),
+    ));
+
+    let mut list_state = ListState::default();
+    list_state.select(Some(selected.min(items.len() - 1)));
+    f.render_stateful_widget(
+        List::new(items).block(
+            Block::default()
+                .borders(Borders::LEFT | Borders::RIGHT)
+                .border_style(Style::default().fg(Color::Cyan)),
+        ),
+        chunks[1],
+        &mut list_state,
+    );
+
+    let footer = Line::from(Span::styled(
+        " [Enter] 录入密钥/启用  [Ctrl+D] 删除已存密钥  [Esc] 关闭",
+        Style::default().fg(Color::DarkGray),
+    ));
+    f.render_widget(
+        Paragraph::new(footer).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan)),
+        ),
+        chunks[2],
+    );
+}
+
+fn draw_enter_provider_key_modal(
+    f: &mut Frame<'_>,
+    provider: &crate::llm::providers::ProviderDescriptor,
+    buf: &str,
+    cursor: usize,
+    reveal: bool,
+    error: Option<&str>,
+) {
+    let area = centered_rect(70, 11, f.area());
+    f.render_widget(Clear, area);
+
+    let shown = if reveal {
+        buf.to_owned()
+    } else {
+        "•".repeat(buf.chars().count())
+    };
+    let b: String = shown.chars().take(cursor).collect();
+    let c: String = shown
+        .chars()
+        .nth(cursor)
+        .map(|ch| ch.to_string())
+        .unwrap_or_else(|| " ".to_owned());
+    let a: String = shown.chars().skip(cursor + 1).collect();
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            format!("  端点: {} ({})", provider.base_url, provider.api.label()),
+            Style::default().fg(Color::Gray),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  API Key: ", Style::default().fg(Color::Cyan)),
+            Span::styled(b, Style::default().fg(Color::White)),
+            Span::styled(c, Style::default().fg(Color::Black).bg(Color::Cyan)),
+            Span::styled(a, Style::default().fg(Color::White)),
+        ]),
+        Line::from(""),
+    ];
+    if let Some(err) = error {
+        lines.push(Line::from(Span::styled(
+            format!("  ✗ {err}"),
+            Style::default().fg(Color::Red),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            "  [Enter] 立即写入 auth.json (0600)  [Ctrl+R] 显隐明文  [Esc] 返回",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+
+    f.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .title(format!(" 绑定密钥: {} ({}) ", provider.name, provider.id))
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan)),
+        ),
+        area,
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Modal rendering directly consumes borrowed form slices"
+)]
+fn draw_add_custom_provider_modal(
+    f: &mut Frame<'_>,
+    active_field: usize,
+    id: &str,
+    name: &str,
+    api: crate::llm::providers::ProviderApi,
+    base_url: &str,
+    key: &str,
+    reveal: bool,
+    error: Option<&str>,
+) {
+    let area = centered_rect(74, 15, f.area());
+    f.render_widget(Clear, area);
+
+    let shown_key = if reveal {
+        key.to_owned()
+    } else {
+        "•".repeat(key.chars().count())
+    };
+
+    let field_line = |idx: usize, label: &str, val: &str, hint: &str| {
+        let focused = active_field == idx;
+        let st = if focused {
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::White)
+        };
+        let content_span = if val.is_empty() && !focused {
+            Span::styled(hint.to_owned(), Style::default().fg(Color::DarkGray))
+        } else {
+            Span::styled(val.to_owned(), st)
+        };
+        Line::from(vec![
+            Span::styled(
+                format!(" {} {:<18}: ", if focused { "▸" } else { " " }, label),
+                st,
+            ),
+            content_span,
+            if focused && idx != 2 {
+                Span::styled("█", Style::default().fg(Color::Cyan))
+            } else {
+                Span::raw("")
+            },
+        ])
+    };
+
+    let api_disp = format!("◀ {} ▶", api.label());
+    let mut lines = vec![
+        Line::from(""),
+        field_line(0, "服务商 ID", id, "例如 oneapi / vllm (必填)"),
+        field_line(1, "显示名称", name, "例如 公司内网网关 (可选)"),
+        field_line(2, "接口协议", &api_disp, ""),
+        field_line(3, "Base URL", base_url, "例如 https://api.example.com/v1"),
+        field_line(4, "API Key", &shown_key, "可选，填写后存入 auth.json"),
+        Line::from(""),
+    ];
+    if let Some(err) = error {
+        lines.push(Line::from(Span::styled(
+            format!("  ✗ {err}"),
+            Style::default().fg(Color::Red),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            "  [Tab/↑↓] 切换字段  [←/→] 切换协议  [Ctrl+R] 显隐密钥  [Enter] 确认添加  [Esc] 返回",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+
+    f.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .title(" 新增自定义服务商 ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan)),
+        ),
+        area,
+    );
+}
+
+fn draw_select_model_modal(
+    f: &mut Frame<'_>,
+    state: &TuiState,
+    for_small: bool,
+    query: &str,
+    cursor: usize,
+    selected: usize,
+    error: Option<&str>,
+) {
+    let area = centered_rect(78, 24, f.area());
+    f.render_widget(Clear, area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(12),
+            Constraint::Length(3),
+        ])
+        .split(area);
+
+    let b: String = query.chars().take(cursor).collect();
+    let c: String = query
+        .chars()
+        .nth(cursor)
+        .map(|ch| ch.to_string())
+        .unwrap_or_else(|| " ".to_owned());
+    let a: String = query.chars().skip(cursor + 1).collect();
+    let sync_hint = if state.syncing_models {
+        Span::styled(
+            "  ⏳ 同步在线 /models...",
+            Style::default().fg(Color::Yellow),
+        )
+    } else {
+        Span::raw("")
+    };
+
+    let search_line = Line::from(vec![
+        Span::styled(" 🔍 搜索模型: ", Style::default().fg(Color::Cyan)),
+        Span::styled(b, Style::default().fg(Color::White)),
+        Span::styled(c, Style::default().fg(Color::Black).bg(Color::Cyan)),
+        Span::styled(a, Style::default().fg(Color::White)),
+        sync_hint,
+    ]);
+    f.render_widget(
+        Paragraph::new(search_line).block(
+            Block::default()
+                .title(if for_small {
+                    " 选择轻量标题模型 (llm.small_model) "
+                } else {
+                    " 选择主模型 (llm.model) "
+                })
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan)),
+        ),
+        chunks[0],
+    );
+
+    let filtered = state.filtered_model_indices(query);
+    let show_auto_row = query.trim().is_empty();
+    let custom_spec = if ModelSpec::parse(query).is_ok()
+        && !filtered.iter().any(|&i| {
+            state.model_choices[i]
+                .full_spec
+                .eq_ignore_ascii_case(query.trim())
+        }) {
+        Some(query.trim())
+    } else {
+        None
+    };
+
+    let mut items: Vec<ListItem<'_>> = Vec::new();
+    if show_auto_row {
+        let auto_label = if for_small {
+            "(自动跟随主模型 — 不单独指定 small_model)"
+        } else {
+            "(自动模式 — 自动选用首个已连接服务商推荐模型)"
+        };
+        items.push(styled_list_item(auto_label.to_owned(), selected == 0));
+    }
+
+    let offset = usize::from(show_auto_row);
+    for (pos, &choice_idx) in filtered.iter().enumerate() {
+        let row_idx = pos + offset;
+        let choice = &state.model_choices[choice_idx];
+        let dot = if choice.connected { "●" } else { "○" };
+        let live_tag = if choice.from_live_api {
+            " [在线探测]"
+        } else {
+            ""
+        };
+        let label = format!(
+            "{dot} {:<36} {}{live_tag}",
+            choice.full_spec,
+            pad_display_width(&choice.provider_name, 22)
+        );
+        items.push(styled_list_item(label, row_idx == selected));
+    }
+
+    if let Some(cs) = custom_spec {
+        let row_idx = offset + filtered.len();
+        items.push(styled_list_item(
+            format!("+ 直接使用输入的模型标识: {cs}"),
+            row_idx == selected,
+        ));
+    }
+
+    if items.is_empty() {
+        items.push(ListItem::new(
+            "  (无匹配模型 — 可直接输入 `provider/model` 格式自定义模型名)",
+        ));
+    }
+
+    let mut list_state = ListState::default();
+    list_state.select(Some(selected.min(items.len() - 1)));
+    f.render_stateful_widget(
+        List::new(items).block(
+            Block::default()
+                .borders(Borders::LEFT | Borders::RIGHT)
+                .border_style(Style::default().fg(Color::Cyan)),
+        ),
+        chunks[1],
+        &mut list_state,
+    );
+
+    let footer = if let Some(err) = error {
+        Line::from(Span::styled(
+            format!(" ✗ {err}"),
+            Style::default().fg(Color::Red),
+        ))
+    } else {
+        Line::from(Span::styled(
+            " [↑/↓] 移动  [Enter] 确认选择 (别忘了 Ctrl+S 保存配置)  [Esc] 取消",
+            Style::default().fg(Color::DarkGray),
+        ))
+    };
+    f.render_widget(
+        Paragraph::new(footer).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan)),
+        ),
+        chunks[2],
+    );
+}
+
 fn draw_confirm_quit_modal(f: &mut Frame<'_>) {
     let area = centered_rect(58, 8, f.area());
     f.render_widget(Clear, area);
@@ -1055,44 +1531,26 @@ fn render_item_help_block(f: &mut Frame<'_>, block_title: &str, help: &ItemHelp,
 fn llm_item_help(state: &TuiState) -> ItemHelp {
     match state.llm_idx {
         0 => ItemHelp {
-            title: "服务商快速预设",
-            body: format!(
-                "一键填入主流 OpenAI 兼容服务商的推荐接口地址、密钥环境变量名与轻量标题模型。当前预设：{}。",
-                state.current_preset().label()
-            ),
-            hint: "操作: [←/→/Space/Enter] 循环切换预设 · [t] 实时连通测速",
+            title: "连接服务商 / 管理密钥 (auth.json)",
+            body: "独立管理各服务商 API Key（以 0600 权限存储在 ~/.local/share/termbrief/auth.json），切换模型或服务商时凭证长期保留、绝不互相覆盖；也可在此新增自定义 OpenAI 兼容网关或 Anthropic 代理。".into(),
+            hint: "操作: [Enter / c] 打开服务商连接与密钥管理弹窗 · [t] 连通测速",
         },
         1 => ItemHelp {
-            title: "接口地址 (llm.base_url)",
-            body: "OpenAI 兼容 API 基础地址（无需填写 /chat/completions 后缀），例如 https://api.openai.com/v1 或本地 http://127.0.0.1:11434/v1。".into(),
-            hint: "操作: [Enter] 编辑接口地址",
+            title: "主模型 (llm.model)",
+            body: "执行 `tbrief` / `tbr` / `Alt+s` 生成深度窗口总结或 `-q` 提问时使用的模型，统一采用 `provider/model` 格式（如 `deepseek/deepseek-chat`、`anthropic/claude-sonnet-4-5`）。留空时自动匹配首个已就绪服务商。".into(),
+            hint: "操作: [Enter] 打开模糊搜索选模型弹窗 (自动拉取在线 /models 列表)",
         },
         2 => ItemHelp {
-            title: "密钥环境变量 (llm.api_key_env)",
-            body: "指定用于读取 API Key 的环境变量名称。推荐在 ~/.zshrc 或 ~/.bashrc 中 export 对应变量，避免明文密钥写入配置文件（未命中时也会兜底读取 $TERMBRIEF_API_KEY）。".into(),
-            hint: "操作: [Enter] 编辑环境变量名",
+            title: "轻量标题模型 (llm.small_model)",
+            body: "每次命令执行后用于后台 O(1) 增量更新 L1 工作记忆与生成窗口短标题的快速轻量模型。留空时默认跟随主模型（自动模式下选用服务商轻量推荐模型），也可单独指定如 `anthropic/claude-haiku-4-5`。".into(),
+            hint: "操作: [Enter] 选择轻量模型或设为跟随主模型",
         },
         3 => ItemHelp {
-            title: "直填密钥 (llm.api_key)",
-            body: "直接在 config.toml 中保存 API Key（优先级高于环境变量，保存时自动强制设置 0600 仅当前用户可读写权限）。".into(),
-            hint: "操作: [Enter] 录入密钥 (输入框内按 Ctrl+R 切换明文/掩码)",
-        },
-        4 => ItemHelp {
-            title: "标题模型 (llm.title_model)",
-            body: "每次命令执行后用于 O(1) 增量更新 L1 工作记忆与生成窗口短标题的模型。强烈建议选用低延迟轻量模型（如 gpt-4o-mini / deepseek-flash / qwen-turbo）。".into(),
-            hint: "操作: [Enter] 编辑标题模型名称",
-        },
-        5 => ItemHelp {
-            title: "总结模型 (llm.summary_model)",
-            body: "手动执行 `tbrief` / `tbr` / `Alt+s` 生成完整窗口复盘或追问时使用的模型。留空则自动复用标题模型，也可单独指定更强的推理模型。".into(),
-            hint: "操作: [Enter] 编辑总结模型名称 (留空自动复用 title_model)",
-        },
-        6 => ItemHelp {
             title: "标题接口关闭思考模式 (llm.disable_title_thinking)",
             body: "推荐开启：针对混合推理模型（DeepSeek / Qwen3 / GLM / OpenRouter）在高频标题更新时自动注入关闭思考参数，大幅节省输出 Token 并避免 max_tokens 截断；不影响 `tbrief sum`。".into(),
             hint: "操作: [Space/←/→/Enter] 切换开关",
         },
-        7 => ItemHelp {
+        4 => ItemHelp {
             title: "输出语言 (llm.language)",
             body: format!(
                 "控制自动窗口标题、L1/L2 增量记忆摘要以及 `tbrief sum` 复盘报告的输出语言（当前：{}）。",
@@ -1100,9 +1558,9 @@ fn llm_item_help(state: &TuiState) -> ItemHelp {
             ),
             hint: "操作: [Space/←/→/Enter] 切换 zh-CN / en",
         },
-        8 => ItemHelp {
+        5 => ItemHelp {
             title: "采样温度 (llm.temperature)",
-            body: "控制模型采样随机性（范围 0.0 ~ 2.0，默认 0.20）。保持较低温度有助于 JSON 增量状态机稳定解析，并让窗口标题风格保持克制一致。".into(),
+            body: "控制模型采样随机性（范围 0.0 ~ 2.0，默认 0.20；Anthropic 接口自动钳制在 0.0 ~ 1.0）。保持较低温度有助于 JSON 增量状态机稳定解析。".into(),
             hint: "操作: [←/→] 每次微调 0.1 · [Enter] 直接输入数值",
         },
         _ => ItemHelp {
@@ -1440,10 +1898,10 @@ mod tests {
     fn test_cursor_navigation_updates_right_help_across_all_option_tabs() {
         let mut state = TuiState::new(PathBuf::from("/tmp/config.toml"), Config::default());
 
-        // Tab 1: LLM (10 items)
+        // Tab 1: LLM (7 items)
         state.tab = ActiveTab::Llm;
         let mut prev_screen = String::new();
-        for idx in 0..10 {
+        for idx in 0..7 {
             state.llm_idx = idx;
             let help = llm_item_help(&state);
             let right_screen = render_right_half_to_string(&state);

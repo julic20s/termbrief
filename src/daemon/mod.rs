@@ -1,3 +1,4 @@
+use crate::auth::AuthStore;
 use crate::config::{AppPaths, Config, TmuxMultiPaneStrategy};
 use crate::ipc::{IpcRequest, IpcResponse};
 use crate::llm::{heuristic_fallback_l1, LlmClient};
@@ -52,14 +53,16 @@ pub struct DaemonRuntime {
     shutdown_flag: AtomicBool,
     config_generation: AtomicU64,
     last_config_raw: Mutex<String>,
+    last_auth_raw: Mutex<String>,
     last_config_error: Mutex<Option<String>>,
 }
 
 impl DaemonRuntime {
     pub fn new(paths: AppPaths, cfg: Config) -> Result<Arc<Self>> {
         paths.ensure_dirs()?;
+        let auth = AuthStore::load(&paths.auth_file)?;
         let redactor = Arc::new(RedactorEngine::new(cfg.redaction.clone())?);
-        let llm = Arc::new(LlmClient::new(cfg.llm.clone())?);
+        let llm = Arc::new(LlmClient::from_config(&cfg, &auth)?);
         let store = MemoryStore::open(&paths.db_file, cfg.memory.clone())?;
         let _ = store.prune_expired();
         if let Ok(reaped) = store.reap_dead_sessions() {
@@ -70,6 +73,7 @@ impl DaemonRuntime {
             }
         }
         let initial_raw = fs::read_to_string(&paths.config_file).unwrap_or_default();
+        let initial_auth_raw = fs::read_to_string(&paths.auth_file).unwrap_or_default();
 
         Ok(Arc::new(Self {
             paths,
@@ -83,6 +87,7 @@ impl DaemonRuntime {
             shutdown_flag: AtomicBool::new(false),
             config_generation: AtomicU64::new(1),
             last_config_raw: Mutex::new(initial_raw),
+            last_auth_raw: Mutex::new(initial_auth_raw),
             last_config_error: Mutex::new(None),
         }))
     }
@@ -162,9 +167,16 @@ impl DaemonRuntime {
             String::new()
         };
 
+        let current_auth_raw = if self.paths.auth_file.exists() {
+            fs::read_to_string(&self.paths.auth_file).unwrap_or_default()
+        } else {
+            String::new()
+        };
+
         if skip_if_unchanged {
             let last_raw = self.last_config_raw.lock().await;
-            if *last_raw == current_raw {
+            let last_auth = self.last_auth_raw.lock().await;
+            if *last_raw == current_raw && *last_auth == current_auth_raw {
                 // If user reverted a broken edit back to the active valid config, clear any stale error banner
                 *self.last_config_error.lock().await = None;
                 return Ok(());
@@ -174,8 +186,9 @@ impl DaemonRuntime {
         let attempt = (|| -> Result<(Config, Arc<RedactorEngine>, Arc<LlmClient>)> {
             let new_cfg = Config::load(&self.paths.config_file)?;
             new_cfg.validate()?;
+            let new_auth = AuthStore::load(&self.paths.auth_file)?;
             let new_redactor = Arc::new(RedactorEngine::new(new_cfg.redaction.clone())?);
-            let new_llm = Arc::new(LlmClient::new(new_cfg.llm.clone())?);
+            let new_llm = Arc::new(LlmClient::from_config(&new_cfg, &new_auth)?);
             Ok((new_cfg, new_redactor, new_llm))
         })();
 
@@ -185,8 +198,8 @@ impl DaemonRuntime {
                 let consistent = new_cfg.redaction.consistent_placeholders;
                 let mem_cfg = new_cfg.memory.clone();
                 let mode_str = new_cfg.capture.mode.as_str().to_string();
-                let model_str = new_cfg.llm.title_model.clone();
-                let url_str = new_cfg.llm.base_url.clone();
+                let sum_model_str = new_llm.summary_target().full_spec();
+                let title_model_str = new_llm.title_target().full_spec();
                 let lvl_str = new_cfg.daemon.log_level.clone();
 
                 *self.cfg.lock().await = new_cfg;
@@ -200,11 +213,12 @@ impl DaemonRuntime {
                     }
                 }
                 *self.last_config_raw.lock().await = current_raw;
+                *self.last_auth_raw.lock().await = current_auth_raw;
                 *self.last_config_error.lock().await = None;
                 let gen = self.config_generation.fetch_add(1, Ordering::Relaxed) + 1;
                 info!(
-                    "config_reloaded | gen=#{} mode={} model={} url={} log_level={}",
-                    gen, mode_str, model_str, url_str, lvl_str
+                    "config_reloaded | gen=#{} mode={} model={} title_model={} log_level={}",
+                    gen, mode_str, sum_model_str, title_model_str, lvl_str
                 );
                 Ok(())
             }
@@ -242,17 +256,22 @@ pub async fn run_daemon_server(paths: AppPaths, cfg: Config) -> Result<()> {
     }
 
     let startup_mode = cfg.capture.mode.as_str().to_string();
-    let startup_model = cfg.llm.title_model.clone();
-    let startup_url = cfg.llm.base_url.clone();
     let startup_lvl = cfg.daemon.log_level.clone();
     let state = DaemonRuntime::new(paths.clone(), cfg)?;
+    let (startup_sum_model, startup_title_model) = {
+        let llm = state.llm.lock().await;
+        (
+            llm.summary_target().full_spec(),
+            llm.title_target().full_spec(),
+        )
+    };
     info!(
-        "tbriefd started | pid={} version={} mode={} model={} url={} log_level={} socket={:?} log={:?}",
+        "tbriefd started | pid={} version={} mode={} model={} title_model={} log_level={} socket={:?} log={:?}",
         std::process::id(),
         env!("CARGO_PKG_VERSION"),
         startup_mode,
-        startup_model,
-        startup_url,
+        startup_sum_model,
+        startup_title_model,
         startup_lvl,
         paths.socket_file,
         paths.log_file
@@ -333,6 +352,11 @@ async fn wait_until_shutdown(state: &DaemonRuntime) {
 
 fn start_config_watcher(state: Arc<DaemonRuntime>) -> Option<RecommendedWatcher> {
     let config_dir = state.paths.config_file.parent()?.to_path_buf();
+    let auth_dir = state
+        .paths
+        .auth_file
+        .parent()
+        .map(std::path::Path::to_path_buf);
     if let Err(e) = fs::create_dir_all(&config_dir) {
         warn!(
             "Failed to create config dir for watching {:?}: {}",
@@ -340,7 +364,15 @@ fn start_config_watcher(state: Arc<DaemonRuntime>) -> Option<RecommendedWatcher>
         );
         return None;
     }
-    let target_name = state.paths.config_file.file_name()?.to_os_string();
+    if let Some(ref ad) = auth_dir {
+        let _ = fs::create_dir_all(ad);
+    }
+    let config_name = state.paths.config_file.file_name()?.to_os_string();
+    let auth_name = state
+        .paths
+        .auth_file
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string);
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     let watcher_res = notify::recommended_watcher(move |res: notify::Result<Event>| {
@@ -352,11 +384,12 @@ fn start_config_watcher(state: Arc<DaemonRuntime>) -> Option<RecommendedWatcher>
             ) {
                 return;
             }
-            let touches_config = event
-                .paths
-                .iter()
-                .any(|p| p.file_name() == Some(target_name.as_os_str()));
-            if touches_config {
+            let touches_target = event.paths.iter().any(|p| {
+                let fname = p.file_name();
+                fname == Some(config_name.as_os_str())
+                    || (auth_name.is_some() && fname == auth_name.as_deref())
+            });
+            if touches_target {
                 let _ = tx.send(());
             }
         }
@@ -374,10 +407,17 @@ fn start_config_watcher(state: Arc<DaemonRuntime>) -> Option<RecommendedWatcher>
         warn!("Failed to watch config directory {:?}: {}", config_dir, e);
         return None;
     }
+    if let Some(ref ad) = auth_dir {
+        if ad != &config_dir {
+            if let Err(e) = watcher.watch(ad, RecursiveMode::NonRecursive) {
+                warn!("Failed to watch auth directory {:?}: {}", ad, e);
+            }
+        }
+    }
 
     info!(
-        "Watching {:?} for automatic config hot-reload",
-        state.paths.config_file
+        "Watching {:?} and {:?} for automatic hot-reload",
+        state.paths.config_file, state.paths.auth_file
     );
 
     tokio::spawn(async move {
@@ -1243,12 +1283,12 @@ async fn execute_summary_inner(state: &DaemonRuntime, session_id: &str, force: b
     let cfg = state.cfg.lock().await.clone();
     let llm = state.llm.lock().await.clone();
 
-    let (transition, payload_record) = if llm.is_configured() {
+    let (transition, payload_record) = if llm.is_title_configured() {
         info!(
             "[{}] llm_title_req | model={} url={} l0_events={} force={}",
             session_id,
-            cfg.llm.title_model,
-            cfg.llm.base_url,
+            llm.title_target().full_spec(),
+            llm.title_target().base_url,
             l0_events.len(),
             force
         );
@@ -1286,8 +1326,11 @@ async fn execute_summary_inner(state: &DaemonRuntime, session_id: &str, force: b
     } else {
         let fb = heuristic_fallback_l1(&session_rec.l1, &l0_events);
         info!(
-            "[{}] llm_unconfigured | missing API key (${}) -> local fallback title=\"{}\"",
-            session_id, cfg.llm.api_key_env, fb.window_title
+            "[{}] llm_unconfigured | target={} ({}) -> local fallback title=\"{}\"",
+            session_id,
+            llm.title_target().full_spec(),
+            llm.title_target().credential_source.badge(),
+            fb.window_title
         );
         let payload = crate::llm::build_incremental_user_payload(&session_rec.l1, &l0_events);
         (fb, payload)
@@ -1362,7 +1405,7 @@ async fn execute_summary_inner(state: &DaemonRuntime, session_id: &str, force: b
         if let Some(ref wg) = session_rec.window_group_id {
             state.reap_stale_sessions().await;
             let siblings = state.store.lock().await.list_sibling_panes(wg)?;
-            if siblings.len() > 1 && llm.is_configured() {
+            if siblings.len() > 1 && llm.is_title_configured() {
                 let l1s: Vec<_> = siblings.into_iter().map(|s| s.l1).collect();
                 if let Ok(merged) = llm.merge_pane_titles(&l1s).await {
                     if !merged.is_empty() {

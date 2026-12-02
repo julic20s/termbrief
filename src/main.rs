@@ -1,3 +1,4 @@
+mod auth;
 mod config;
 mod daemon;
 mod ipc;
@@ -8,10 +9,15 @@ mod redactor;
 mod terminal;
 mod tui;
 
+use crate::auth::{mask_api_key, AuthStore};
 use crate::config::{AppPaths, CaptureMode, Config};
 use crate::ipc::{
     notify_session_exit_fast, send_hook_std, send_request, spawn_daemon_detached, IpcRequest,
     IpcResponse,
+};
+use crate::llm::providers::{
+    collect_model_choices, pad_display_width, resolve_all_providers, resolve_provider,
+    resolve_provider_credential, CredentialSource, CustomProviderConfig, ProviderApi,
 };
 use crate::llm::LlmClient;
 use crate::memory::SessionSnapshot;
@@ -95,7 +101,28 @@ enum Commands {
         /// 待测试文本（留空则从标准输入读取）
         text: Option<String>,
     },
-    /// 打开全屏交互式配置中心 TUI（支持服务商预设、在线测速、标题预览与实时脱敏沙盒）
+    /// 绑定或管理模型服务商凭证 (~/.local/share/termbrief/auth.json)
+    #[command(visible_alias = "connect")]
+    Auth {
+        #[command(subcommand)]
+        action: Option<AuthAction>,
+    },
+    /// 交互式搜索切换模型，或直接指定 `provider/model`
+    #[command(visible_alias = "models")]
+    Model {
+        /// 直接设置目标模型 (格式: `provider/model`，留空打开交互式模糊搜索选择器)
+        spec: Option<String>,
+        /// 将指定模型设为轻量标题模型 (`llm.small_model`)
+        #[arg(long)]
+        small: bool,
+        /// 清空独立标题模型设置，恢复自动跟随主模型
+        #[arg(long)]
+        clear_small: bool,
+        /// 列出当前已就绪服务商与可用模型列表 (自动合并在线 `/models` 探测结果)
+        #[arg(short, long)]
+        list: bool,
+    },
+    /// 打开全屏交互式配置中心 TUI（支持服务商连接、模型选择、标题预览与实时脱敏沙盒）
     #[command(visible_alias = "ui")]
     Tui,
     /// 管理配置文件（无参数直接打开交互式 TUI；子命令支持 init | path | show | set）
@@ -146,6 +173,33 @@ enum Commands {
     /// \[内部高速通道\] 输出指定会话的本地标题缓存文件路径
     #[command(hide = true)]
     TitleCachePath { session_id: String },
+}
+
+#[derive(Subcommand, Debug)]
+enum AuthAction {
+    /// 绑定服务商 API Key（不带 --key 时打开交互式向导）
+    Login {
+        /// 服务商 ID（如 deepseek / openai / anthropic / dashscope / openrouter，或自定义 ID）
+        provider: Option<String>,
+        /// 直接传入 API Key（适合非交互脚本）
+        #[arg(short, long)]
+        key: Option<String>,
+        /// 新增或覆盖自定义服务商的 Base URL（可选）
+        #[arg(long)]
+        base_url: Option<String>,
+        /// 自定义服务商接口协议: openai-compatible | anthropic
+        #[arg(long, default_value = "openai-compatible")]
+        api: String,
+    },
+    /// 查看所有内置与自定义服务商的凭证就绪状态
+    #[command(visible_alias = "ls")]
+    List,
+    /// 移除 auth.json 中已保存的服务商密钥
+    #[command(visible_alias = "rm")]
+    Logout {
+        /// 要移除凭证的服务商 ID
+        provider: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -380,6 +434,13 @@ async fn run_async_cli(paths: AppPaths, command: Option<Commands>) -> Result<()>
             logging::init_daemon_logging(&paths, &cfg.daemon);
             daemon::run_daemon_server(paths, cfg).await
         }
+        Commands::Auth { action } => handle_auth_cmd(&paths, action).await,
+        Commands::Model {
+            spec,
+            small,
+            clear_small,
+            list,
+        } => handle_model_cmd(&paths, spec, small, clear_small, list).await,
         Commands::Tui => tui::run_config_tui(&paths).await,
         Commands::Config { action } => match action {
             Some(act) => handle_config_cmd(&paths, act).await,
@@ -487,6 +548,247 @@ async fn run_async_cli(paths: AppPaths, command: Option<Commands>) -> Result<()>
     }
 }
 
+async fn handle_auth_cmd(paths: &AppPaths, action: Option<AuthAction>) -> Result<()> {
+    match action {
+        None => tui::picker::run_auth_wizard(paths, None).await,
+        Some(AuthAction::Login {
+            provider,
+            key,
+            base_url,
+            api,
+        }) => {
+            if key.is_none() && base_url.is_none() {
+                return tui::picker::run_auth_wizard(paths, provider.as_deref()).await;
+            }
+            let Some(raw_prov) = provider else {
+                anyhow::bail!("使用 --key 或 --base-url 时需指定服务商 ID，例如 `tbrief auth login deepseek --key sk-...`");
+            };
+            let prov_id = raw_prov.trim().to_ascii_lowercase();
+            let mut cfg = Config::load_file_only(&paths.config_file)?;
+            let mut auth = AuthStore::load(&paths.auth_file)?;
+
+            if let Some(url) = base_url {
+                let parsed_api = match api.trim().to_ascii_lowercase().as_str() {
+                    "anthropic" | "anthropic-messages" => ProviderApi::Anthropic,
+                    "openai" | "openai-compatible" => ProviderApi::OpenaiCompatible,
+                    other => anyhow::bail!(
+                        "不支持的协议 '{}'：支持 openai-compatible | anthropic",
+                        other
+                    ),
+                };
+                let entry =
+                    cfg.providers
+                        .entry(prov_id.clone())
+                        .or_insert_with(|| CustomProviderConfig {
+                            api: parsed_api,
+                            ..CustomProviderConfig::default()
+                        });
+                entry.api = parsed_api;
+                entry.base_url = url.trim().to_owned();
+                cfg.save(&paths.config_file)?;
+            }
+
+            let Some(desc) = resolve_provider(&prov_id, &cfg.providers) else {
+                anyhow::bail!(
+                    "未知服务商 '{}'：内置服务商无需额外参数，自定义服务商请附带 `--base-url https://...`",
+                    prov_id
+                );
+            };
+
+            if let Some(k) = key {
+                let trimmed = k.trim();
+                if trimmed.is_empty() {
+                    anyhow::bail!("API Key 不能为空");
+                }
+                auth.set_api_key(&desc.id, trimmed);
+                auth.save(&paths.auth_file)?;
+                println!(
+                    "✓ 已保存 {} ({}) 凭证 ({}) 至 {}",
+                    desc.name,
+                    desc.id,
+                    mask_api_key(trimmed),
+                    paths.auth_file.display()
+                );
+            }
+
+            // If explicit `cfg.llm.model` had missing credentials, switch to the newly connected provider
+            if !cfg.llm.model.trim().is_empty() {
+                if let Ok(client) = LlmClient::from_config(&cfg, &auth) {
+                    if !client.is_summary_configured() {
+                        if let Some(ref def_m) = desc.default_model {
+                            cfg.llm.model = format!("{}/{def_m}", desc.id);
+                            cfg.save(&paths.config_file)?;
+                        }
+                    }
+                }
+            }
+
+            if paths.socket_file.exists() {
+                let _ = send_request(paths, &IpcRequest::ReloadConfig, false).await;
+            }
+            if let Ok(client) = LlmClient::from_config(&cfg, &auth) {
+                println!(
+                    "  当前生效模型: 主模型 `{}` │ 标题模型 `{}`",
+                    client.summary_target().full_spec(),
+                    client.title_target().full_spec()
+                );
+            }
+            Ok(())
+        }
+        Some(AuthAction::List) => {
+            let cfg = Config::load(&paths.config_file)?;
+            let auth = AuthStore::load(&paths.auth_file)?;
+            let providers = resolve_all_providers(&cfg.providers);
+            println!("凭证存储文件: {}", paths.auth_file.display());
+            println!("\n服务商状态一览:");
+            for p in providers {
+                let (_, src) = resolve_provider_credential(&p, &auth, false);
+                let status_str = match src {
+                    CredentialSource::AuthFile => {
+                        let m = auth
+                            .get_api_key(&p.id)
+                            .map(mask_api_key)
+                            .unwrap_or_default();
+                        format!("✓ auth.json ({m})")
+                    }
+                    CredentialSource::EnvVar(v) => format!("✓ 环境变量 (${v})"),
+                    CredentialSource::LocalKeyless => format!("⚡ 本地免密 ({})", p.base_url),
+                    CredentialSource::Missing {
+                        suggested_env: Some(ev),
+                    } => format!("○ 未配置 (支持 ${ev} 或 `tbrief auth login {}`)", p.id),
+                    CredentialSource::Missing {
+                        suggested_env: None,
+                    } => format!("○ 未配置 (`tbrief auth login {}`)", p.id),
+                };
+                println!(
+                    "  {:<14} {} {}",
+                    p.id,
+                    pad_display_width(&p.name, 24),
+                    status_str
+                );
+            }
+            Ok(())
+        }
+        Some(AuthAction::Logout { provider }) => {
+            let mut auth = AuthStore::load(&paths.auth_file)?;
+            if auth.remove(&provider) {
+                auth.save(&paths.auth_file)?;
+                if paths.socket_file.exists() {
+                    let _ = send_request(paths, &IpcRequest::ReloadConfig, false).await;
+                }
+                println!("✓ 已移除服务商 '{}' 在 auth.json 中的密钥。", provider);
+            } else {
+                println!("服务商 '{}' 在 auth.json 中没有已保存的密钥。", provider);
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn handle_model_cmd(
+    paths: &AppPaths,
+    spec: Option<String>,
+    small: bool,
+    clear_small: bool,
+    list: bool,
+) -> Result<()> {
+    if clear_small {
+        let mut cfg = Config::load_file_only(&paths.config_file)?;
+        cfg.llm.small_model.clear();
+        cfg.save(&paths.config_file)?;
+        if paths.socket_file.exists() {
+            let _ = send_request(paths, &IpcRequest::ReloadConfig, false).await;
+        }
+        println!("✓ 已清空独立轻量模型设置，窗口标题将自动跟随主模型。");
+        if spec.is_none() && !list {
+            return Ok(());
+        }
+    }
+
+    if let Some(raw_spec) = spec {
+        let mut cfg = Config::load_file_only(&paths.config_file)?;
+        let auth = AuthStore::load(&paths.auth_file)?;
+        let trimmed = raw_spec.trim().to_owned();
+        if small {
+            cfg.llm.small_model = trimmed.clone();
+        } else {
+            cfg.llm.model = trimmed.clone();
+        }
+        cfg.save(&paths.config_file)?;
+        if paths.socket_file.exists() {
+            let _ = send_request(paths, &IpcRequest::ReloadConfig, false).await;
+        }
+        let client = LlmClient::from_config(&cfg, &auth)?;
+        let target = if small {
+            client.title_target()
+        } else {
+            client.summary_target()
+        };
+        println!(
+            "✓ 已更新{}为: {} (守护进程已同步生效)",
+            if small {
+                "轻量标题模型"
+            } else {
+                "主模型"
+            },
+            target.full_spec()
+        );
+        if !target.is_ready() {
+            println!(
+                "  ⚠ 提示: 服务商 '{}' 尚未配置凭证，可运行 `tbrief auth login {}` 绑定密钥。",
+                target.provider_name, target.provider_id
+            );
+        }
+        return Ok(());
+    }
+
+    // SAFETY: `STDOUT_FILENO` is a valid standard descriptor; `isatty` has no preconditions.
+    let is_tty = unsafe { libc::isatty(libc::STDOUT_FILENO) } == 1;
+    if list || !is_tty {
+        let cfg = Config::load(&paths.config_file)?;
+        let auth = AuthStore::load(&paths.auth_file)?;
+        let client = LlmClient::from_config(&cfg, &auth)?;
+        let active_sum = client.summary_target().full_spec();
+        let active_title = client.title_target().full_spec();
+
+        println!(
+            "当前生效模型: 主模型 `{}` ({}) │ 标题模型 `{}`",
+            active_sum,
+            client.summary_target().credential_source.badge(),
+            active_title
+        );
+
+        let choices = collect_model_choices(&cfg.providers, &auth, true, true).await;
+        println!("\n可选模型列表 (● 已就绪服务商):");
+        for c in choices {
+            let dot = if c.connected { "●" } else { "○" };
+            let mut marks = Vec::new();
+            if c.full_spec == active_sum {
+                marks.push("主模型");
+            }
+            if c.full_spec == active_title && !cfg.llm.small_model.trim().is_empty() {
+                marks.push("标题模型");
+            }
+            if c.from_live_api {
+                marks.push("在线探测");
+            }
+            let suffix = if marks.is_empty() {
+                String::new()
+            } else {
+                format!("  [{}]", marks.join(", "))
+            };
+            println!(
+                "  {dot} {:<38} {}{suffix}",
+                c.full_spec,
+                pad_display_width(&c.provider_name, 22)
+            );
+        }
+        return Ok(());
+    }
+
+    tui::picker::run_model_picker(paths, None).await
+}
+
 async fn handle_config_cmd(paths: &AppPaths, action: ConfigAction) -> Result<()> {
     match action {
         ConfigAction::Init { force } => {
@@ -544,6 +846,21 @@ async fn handle_status_cmd(paths: &AppPaths) -> Result<()> {
     {
         let det = detect_current_terminal();
         let wrapped = std::env::var("TERMBRIEF_WRAPPED").as_deref() == Ok("1");
+        let cfg = Config::load(&paths.config_file).unwrap_or_default();
+        let auth = AuthStore::load(&paths.auth_file).unwrap_or_default();
+        let llm_detail = match LlmClient::from_config(&cfg, &auth) {
+            Ok(c) if llm_configured => format!(
+                "已就绪 — 主模型 `{}` │ 标题 `{}` ({})",
+                c.summary_target().full_spec(),
+                c.title_target().full_spec(),
+                c.summary_target().credential_source.badge()
+            ),
+            Ok(c) => format!(
+                "未配置凭证 ({}) — 运行 `tbrief auth` 一键绑定",
+                c.summary_target().provider_name
+            ),
+            Err(_) => "配置待修正 — 运行 `tbrief model` 选择模型".to_owned(),
+        };
         println!(
             "tbriefd 守护进程 : 运行中 (PID {}, v{}, 配置热更 Gen #{})",
             pid, version, config_generation
@@ -552,14 +869,7 @@ async fn handle_status_cmd(paths: &AppPaths) -> Result<()> {
             "采集模式         : {} (当前终端={}, 内置PTY包装={})",
             capture_mode, det.term_program, wrapped
         );
-        println!(
-            "LLM 接口状态     : {}",
-            if llm_configured {
-                "已就绪"
-            } else {
-                "未配置 API Key (当前使用本地启发式降级)"
-            }
-        );
+        println!("LLM 接口状态     : {llm_detail}");
         if let Some(err) = last_config_error {
             println!("最近配置告警     : ⚠ {} (已保留上一份有效配置)", err);
         }
@@ -617,7 +927,8 @@ async fn handle_sum_cmd(
     force_local: bool,
 ) -> Result<()> {
     let cfg = Config::load(&paths.config_file)?;
-    let llm = LlmClient::new(cfg.llm.clone())?;
+    let auth = AuthStore::load(&paths.auth_file)?;
+    let llm = LlmClient::from_config(&cfg, &auth)?;
 
     if all {
         let resp = send_request(
@@ -636,8 +947,8 @@ async fn handle_sum_cmd(
             return Ok(());
         }
 
-        if force_local || !llm.is_configured() {
-            let rendered = format_local_all_sessions(&sessions, !llm.is_configured(), &cfg);
+        if force_local || !llm.is_summary_configured() {
+            let rendered = format_local_all_sessions(&sessions, !llm.is_summary_configured());
             print!("{}", rendered);
             if let Some(p) = export_path {
                 fs::write(&p, &rendered)?;
@@ -687,9 +998,9 @@ async fn handle_sum_cmd(
         return Ok(());
     };
 
-    if force_local || !llm.is_configured() {
+    if force_local || !llm.is_summary_configured() {
         let rendered =
-            format_local_snapshot(&snap, live_screen.as_deref(), !llm.is_configured(), &cfg);
+            format_local_snapshot(&snap, live_screen.as_deref(), !llm.is_summary_configured());
         print!("{}", rendered);
         if let Some(p) = export_path {
             fs::write(&p, &rendered)?;
@@ -719,7 +1030,6 @@ fn format_local_snapshot(
     snap: &SessionSnapshot,
     live_screen: Option<&str>,
     missing_key: bool,
-    cfg: &Config,
 ) -> String {
     let mut out = String::new();
     out.push_str(&format!(
@@ -769,19 +1079,14 @@ fn format_local_snapshot(
     }
 
     if missing_key {
-        out.push_str(&format!(
-            "\n> 提示: 当前未检测到环境变量 `${}`，以上为本地增量记忆视图。配置 API Key 后即可启用大模型深度总结。\n",
-            cfg.llm.api_key_env
-        ));
+        out.push_str(
+            "\n> 提示: 当前未配置大模型凭证，以上为本地增量记忆视图。运行 `tbrief auth` 绑定服务商后即可启用深度总结。\n",
+        );
     }
     out
 }
 
-fn format_local_all_sessions(
-    sessions: &[memory::SessionRecord],
-    missing_key: bool,
-    cfg: &Config,
-) -> String {
+fn format_local_all_sessions(sessions: &[memory::SessionRecord], missing_key: bool) -> String {
     let mut out = String::from("## 活跃终端窗口总览\n");
     for s in sessions {
         out.push_str(&format!(
@@ -802,10 +1107,9 @@ fn format_local_all_sessions(
         ));
     }
     if missing_key {
-        out.push_str(&format!(
-            "\n> 提示: 设置 `${}` 后执行 `tbrief sum --all` 可生成跨窗口智能汇总分析。\n",
-            cfg.llm.api_key_env
-        ));
+        out.push_str(
+            "\n> 提示: 运行 `tbrief auth` 绑定服务商凭证后执行 `tbrief sum --all` 可生成跨窗口智能汇总分析。\n",
+        );
     }
     out
 }

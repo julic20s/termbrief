@@ -1,5 +1,11 @@
+use crate::auth::AuthStore;
 use crate::config::{Config, CustomRedactionRule};
+use crate::llm::providers::{
+    collect_model_choices, resolve_active_targets, resolve_all_providers, ModelChoice, ProviderApi,
+    ProviderDescriptor, ResolvedTarget,
+};
 use crate::redactor::RedactorEngine;
+use crate::tui::picker::{filter_model_choices, fuzzy_match_score};
 use regex::Regex;
 use std::path::PathBuf;
 
@@ -51,95 +57,6 @@ impl ActiveTab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LlmPreset {
-    OpenAi,
-    DeepSeek,
-    DashScope,
-    SiliconFlow,
-    OpenRouter,
-    Ollama,
-    Custom,
-}
-
-impl LlmPreset {
-    pub const CYCLE: [LlmPreset; 6] = [
-        LlmPreset::OpenAi,
-        LlmPreset::DeepSeek,
-        LlmPreset::DashScope,
-        LlmPreset::SiliconFlow,
-        LlmPreset::OpenRouter,
-        LlmPreset::Ollama,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::OpenAi => "OpenAI 官方",
-            Self::DeepSeek => "DeepSeek",
-            Self::DashScope => "通义千问 (DashScope)",
-            Self::SiliconFlow => "SiliconFlow (硅基流动)",
-            Self::OpenRouter => "OpenRouter",
-            Self::Ollama => "本地 Ollama (离线零出网)",
-            Self::Custom => "自定义 (Custom)",
-        }
-    }
-
-    pub fn detect(base_url: &str) -> Self {
-        let u = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
-        if u == "https://api.openai.com/v1" {
-            Self::OpenAi
-        } else if u.contains("api.deepseek.com") {
-            Self::DeepSeek
-        } else if u.contains("dashscope.aliyuncs.com") {
-            Self::DashScope
-        } else if u.contains("siliconflow.cn") {
-            Self::SiliconFlow
-        } else if u.contains("openrouter.ai") {
-            Self::OpenRouter
-        } else if u.contains("11434") {
-            Self::Ollama
-        } else {
-            Self::Custom
-        }
-    }
-
-    pub fn apply(self, cfg: &mut Config) {
-        match self {
-            Self::OpenAi => {
-                cfg.llm.base_url = "https://api.openai.com/v1".into();
-                cfg.llm.api_key_env = "OPENAI_API_KEY".into();
-                cfg.llm.title_model = "gpt-4o-mini".into();
-            }
-            Self::DeepSeek => {
-                cfg.llm.base_url = "https://api.deepseek.com/v1".into();
-                cfg.llm.api_key_env = "DEEPSEEK_API_KEY".into();
-                cfg.llm.title_model = "deepseek-flash".into();
-            }
-            Self::DashScope => {
-                cfg.llm.base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1".into();
-                cfg.llm.api_key_env = "DASHSCOPE_API_KEY".into();
-                cfg.llm.title_model = "qwen-turbo".into();
-            }
-            Self::SiliconFlow => {
-                cfg.llm.base_url = "https://api.siliconflow.cn/v1".into();
-                cfg.llm.api_key_env = "SILICONFLOW_API_KEY".into();
-                cfg.llm.title_model = "Qwen/Qwen2.5-7B-Instruct".into();
-            }
-            Self::OpenRouter => {
-                cfg.llm.base_url = "https://openrouter.ai/api/v1".into();
-                cfg.llm.api_key_env = "OPENROUTER_API_KEY".into();
-                cfg.llm.title_model = "openai/gpt-4o-mini".into();
-            }
-            Self::Ollama => {
-                cfg.llm.base_url = "http://127.0.0.1:11434/v1".into();
-                cfg.llm.api_key_env = String::new();
-                cfg.llm.title_model = "qwen2.5-coder:3b".into();
-            }
-            Self::Custom => {}
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RedactionPane {
     Switches,
     Lists,
@@ -183,11 +100,6 @@ impl RedactionListKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextTarget {
-    BaseUrl,
-    ApiKeyEnv,
-    ApiKeyDirect,
-    TitleModel,
-    SummaryModel,
     Temperature,
     TimeoutSecs,
     TitleTemplate,
@@ -209,6 +121,35 @@ pub enum ModalState {
         secret: bool,
         reveal_secret: bool,
         target: TextTarget,
+        error: Option<String>,
+    },
+    ConnectProvider {
+        search: String,
+        cursor: usize,
+        selected: usize,
+    },
+    EnterProviderKey {
+        provider: ProviderDescriptor,
+        buf: String,
+        cursor: usize,
+        reveal: bool,
+        error: Option<String>,
+    },
+    AddCustomProvider {
+        field: usize, // 0 = id, 1 = name, 2 = api, 3 = base_url, 4 = key
+        id: String,
+        name: String,
+        api: ProviderApi,
+        base_url: String,
+        key: String,
+        reveal: bool,
+        error: Option<String>,
+    },
+    SelectModel {
+        for_small: bool,
+        query: String,
+        cursor: usize,
+        selected: usize,
         error: Option<String>,
     },
     EditCustomRule {
@@ -235,7 +176,10 @@ pub enum ProbeStatus {
     #[default]
     Idle,
     Testing,
-    Success(u64),
+    Success {
+        ms: u64,
+        spec: String,
+    },
     Failed(String),
 }
 
@@ -244,8 +188,12 @@ pub const DEFAULT_SANDBOX_SAMPLE: &str =
 
 pub struct TuiState {
     pub config_path: PathBuf,
+    pub auth_path: PathBuf,
     pub saved: Config,
     pub draft: Config,
+    pub auth: AuthStore,
+    pub model_choices: Vec<ModelChoice>,
+    pub syncing_models: bool,
     pub tab: ActiveTab,
     pub llm_idx: usize,
     pub capture_idx: usize,
@@ -263,11 +211,27 @@ pub struct TuiState {
 }
 
 impl TuiState {
+    #[cfg(test)]
     pub fn new(config_path: PathBuf, cfg: Config) -> Self {
+        let auth_path = config_path.with_file_name("auth.json");
+        Self::with_auth(config_path, auth_path, cfg, AuthStore::default())
+    }
+
+    pub fn with_auth(
+        config_path: PathBuf,
+        auth_path: PathBuf,
+        cfg: Config,
+        auth: AuthStore,
+    ) -> Self {
+        let static_choices = build_static_model_choices(&cfg, &auth);
         Self {
             config_path,
+            auth_path,
             saved: cfg.clone(),
             draft: cfg,
+            auth,
+            model_choices: static_choices,
+            syncing_models: false,
             tab: ActiveTab::Llm,
             llm_idx: 0,
             capture_idx: 0,
@@ -289,22 +253,38 @@ impl TuiState {
         self.draft != self.saved
     }
 
-    pub fn current_preset(&self) -> LlmPreset {
-        LlmPreset::detect(&self.draft.llm.base_url)
+    pub fn refresh_static_choices(&mut self) {
+        self.model_choices = build_static_model_choices(&self.draft, &self.auth);
     }
 
-    pub fn cycle_preset(&mut self, forward: bool) {
-        let cur = self.current_preset();
-        let pos = LlmPreset::CYCLE.iter().position(|&p| p == cur);
-        let next = match (pos, forward) {
-            (Some(i), true) => LlmPreset::CYCLE[(i + 1) % LlmPreset::CYCLE.len()],
-            (Some(i), false) => {
-                LlmPreset::CYCLE[(i + LlmPreset::CYCLE.len() - 1) % LlmPreset::CYCLE.len()]
-            }
-            (None, _) => LlmPreset::OpenAi,
-        };
-        next.apply(&mut self.draft);
-        self.probe = ProbeStatus::Idle;
+    pub fn resolved_targets(&self) -> Option<(ResolvedTarget, ResolvedTarget)> {
+        resolve_active_targets(
+            &self.draft.llm.model,
+            &self.draft.llm.small_model,
+            &self.draft.providers,
+            &self.auth,
+        )
+        .ok()
+    }
+
+    pub fn all_providers(&self) -> Vec<ProviderDescriptor> {
+        resolve_all_providers(&self.draft.providers)
+    }
+
+    pub fn filtered_provider_indices(&self, search: &str) -> Vec<usize> {
+        let providers = self.all_providers();
+        providers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                let hay = format!("{} {} {}", p.id, p.name, p.base_url);
+                fuzzy_match_score(&hay, search).map(|_| i)
+            })
+            .collect()
+    }
+
+    pub fn filtered_model_indices(&self, query: &str) -> Vec<usize> {
+        filter_model_choices(&self.model_choices, query)
     }
 
     pub fn list_len(&self, kind: RedactionListKind) -> usize {
@@ -354,38 +334,6 @@ impl TuiState {
 
         let val = buf.trim();
         let err: Option<String> = match target {
-            TextTarget::BaseUrl => {
-                if !val.starts_with("http://") && !val.starts_with("https://") {
-                    Some("接口地址必须以 http:// 或 https:// 开头".into())
-                } else {
-                    self.draft.llm.base_url = val.to_string();
-                    self.probe = ProbeStatus::Idle;
-                    None
-                }
-            }
-            TextTarget::ApiKeyEnv => {
-                self.draft.llm.api_key_env = val.to_string();
-                self.probe = ProbeStatus::Idle;
-                None
-            }
-            TextTarget::ApiKeyDirect => {
-                self.draft.llm.api_key = val.to_string();
-                self.probe = ProbeStatus::Idle;
-                None
-            }
-            TextTarget::TitleModel => {
-                if val.is_empty() {
-                    Some("标题模型名称不能为空".into())
-                } else {
-                    self.draft.llm.title_model = val.to_string();
-                    self.probe = ProbeStatus::Idle;
-                    None
-                }
-            }
-            TextTarget::SummaryModel => {
-                self.draft.llm.summary_model = val.to_string();
-                None
-            }
             TextTarget::Temperature => match val.parse::<f32>() {
                 Ok(v) if (0.0..=2.0).contains(&v) => {
                     self.draft.llm.temperature = v;
@@ -425,7 +373,7 @@ impl TuiState {
                 } else if let (RedactionListKind::AllowPatterns, Err(re_err)) =
                     (kind, Regex::new(val))
                 {
-                    Some(format!("无效的正则表达式: {}", re_err))
+                    Some(format!("无效的正则表达式: {re_err}"))
                 } else if kind == RedactionListKind::IgnoredCommands
                     && globset::Glob::new(val).is_err()
                 {
@@ -486,7 +434,7 @@ impl TuiState {
         } else if p.is_empty() {
             Some("匹配正则 (pattern) 不能为空".to_string())
         } else if let Err(re_err) = Regex::new(p) {
-            Some(format!("正则表达式语法错误: {}", re_err))
+            Some(format!("正则表达式语法错误: {re_err}"))
         } else {
             None
         };
@@ -523,10 +471,47 @@ impl TuiState {
     /// Evaluate sandbox sample live against current unsaved `draft.redaction`.
     pub fn render_sandbox_output(&self) -> Result<String, String> {
         let engine = RedactorEngine::new(self.draft.redaction.clone())
-            .map_err(|e| format!("脱敏配置校验错误: {}", e))?;
+            .map_err(|e| format!("脱敏配置校验错误: {e}"))?;
         let mut vault = engine.new_vault();
         Ok(engine.redact(&self.sandbox_input, &mut vault))
     }
+}
+
+fn build_static_model_choices(cfg: &Config, auth: &AuthStore) -> Vec<ModelChoice> {
+    let providers = resolve_all_providers(&cfg.providers);
+    let mut connected = Vec::new();
+    let mut unconnected = Vec::new();
+
+    for p in providers {
+        let (_, src) = crate::llm::providers::resolve_provider_credential(&p, auth, false);
+        let is_conn = if p.is_builtin && p.keyless_local {
+            auth.get_api_key(&p.id).is_some() || cfg.providers.contains_key(&p.id)
+        } else {
+            src.is_ready()
+        };
+        let bucket = if is_conn {
+            &mut connected
+        } else {
+            &mut unconnected
+        };
+        for m in &p.static_models {
+            bucket.push(ModelChoice {
+                full_spec: format!("{}/{}", p.id, m),
+                provider_id: p.id.clone(),
+                provider_name: p.name.clone(),
+                model_id: m.clone(),
+                connected: is_conn,
+                from_live_api: false,
+            });
+        }
+    }
+
+    connected.extend(unconnected);
+    connected
+}
+
+pub async fn load_live_model_choices_for_tui(cfg: Config, auth: AuthStore) -> Vec<ModelChoice> {
+    collect_model_choices(&cfg.providers, &auth, true, true).await
 }
 
 /// Insert a char at a character-index cursor safely for multi-byte UTF-8 strings.
@@ -567,15 +552,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_preset_and_dirty_detection() {
+    fn test_model_selection_and_dirty_detection() {
         let mut state = TuiState::new(PathBuf::from("/tmp/config.toml"), Config::default());
         assert!(!state.is_dirty());
-        assert_eq!(state.current_preset(), LlmPreset::OpenAi);
 
-        state.cycle_preset(true);
-        assert_eq!(state.current_preset(), LlmPreset::DeepSeek);
+        state.draft.llm.model = "deepseek/deepseek-chat".into();
         assert!(state.is_dirty());
-        assert_eq!(state.draft.llm.api_key_env, "DEEPSEEK_API_KEY");
+        let (sum_t, title_t) = state.resolved_targets().unwrap();
+        assert_eq!(sum_t.full_spec(), "deepseek/deepseek-chat");
+        assert_eq!(title_t.full_spec(), "deepseek/deepseek-chat");
     }
 
     #[test]
