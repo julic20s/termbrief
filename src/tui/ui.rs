@@ -7,7 +7,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Tabs, Wrap},
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap},
     Frame,
 };
 
@@ -182,6 +182,10 @@ fn draw_llm_tab(f: &mut Frame, state: &TuiState, area: Rect) {
         ("直填密钥 (api_key)", masked_key),
         ("标题模型 (title_model)", state.draft.llm.title_model.clone()),
         ("总结模型 (summary_model)", summary_model_disp),
+        (
+            "标题接口关闭思考模式",
+            bool_badge(state.draft.llm.disable_title_thinking),
+        ),
         ("输出语言 (language)", format!("◀ {} ▶", state.draft.llm.language)),
         ("采样温度 (temperature)", format!("{:.2}", state.draft.llm.temperature)),
         ("请求超时 (timeout_secs)", format!("{} 秒", state.draft.llm.timeout_secs)),
@@ -249,9 +253,10 @@ fn draw_llm_tab(f: &mut Frame, state: &TuiState, area: Rect) {
         1 => "按 [Enter] 编辑 OpenAI 兼容基础路径（不含 /chat/completions 后缀）。",
         2 => "推荐将密钥保存在 .zshrc 环境变量中，此处仅配置变量名。",
         3 => "按 [Enter] 直接录入密钥（输入框内按 Ctrl+R 可切换明文/掩码显示）。",
-        4 => "用于每次命令后增量更新 L1 记忆与生成窗口标题，强烈建议选用低延迟轻量模型（如 gpt-4o-mini / deepseek-chat / qwen-turbo）。",
+        4 => "用于每次命令后增量更新 L1 记忆与生成窗口标题，强烈建议选用低延迟轻量模型（如 gpt-4o-mini / deepseek-flash / qwen-turbo）。",
         5 => "执行 `tbrief` / `tbr` 主动总结窗口时使用的模型；留空则自动复用标题模型。",
-        6 => "切换自动标题与窗口总结的输出语言（zh-CN / en）。",
+        6 => "推荐开启：在高频标题与增量记忆更新中自动关闭推理模型的思考模式（如 deepseek-flash），大幅节省输出 Token 并避免 max_tokens 截断；不影响 `tbrief sum` 深度总结。",
+        7 => "切换自动标题与窗口总结的输出语言（zh-CN / en）。",
         _ => "按 [←/→] 微调数值，或按 [Enter] 直接输入。",
     };
 
@@ -302,6 +307,14 @@ fn draw_capture_tab(f: &mut Frame, state: &TuiState, area: Rect) {
         (
             "慢命令后台轮询间隔",
             format!("{} 秒", state.draft.capture.poll_running_interval_secs),
+        ),
+        (
+            "慢命令轮询退避上限",
+            format!("{} 秒", state.draft.capture.poll_max_interval_secs),
+        ),
+        (
+            "画面无变化跳过轮询",
+            bool_badge(state.draft.capture.skip_unchanged_poll),
         ),
         (
             "连续命令防抖窗口 (debounce)",
@@ -714,7 +727,11 @@ fn render_kv_list(
         .title(title)
         .borders(Borders::ALL)
         .border_style(border_style);
-    f.render_widget(List::new(items).block(block), area);
+    let mut list_state = ListState::default();
+    if !items.is_empty() {
+        list_state.select(Some(selected_idx.min(items.len() - 1)));
+    }
+    f.render_stateful_widget(List::new(items).block(block), area, &mut list_state);
 }
 
 fn render_str_list<'a>(

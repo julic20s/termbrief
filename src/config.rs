@@ -85,6 +85,9 @@ pub struct CaptureConfig {
     pub tail_lines: usize,
     pub max_chars_per_cmd: usize,
     pub poll_running_interval_secs: u64,
+    pub poll_max_interval_secs: u64,
+    pub skip_unchanged_poll: bool,
+    pub interactive_commands: Vec<String>,
     pub pty_scrollback_lines: usize,
 }
 
@@ -97,6 +100,16 @@ impl Default for CaptureConfig {
             tail_lines: 35,
             max_chars_per_cmd: 1800,
             poll_running_interval_secs: 15,
+            poll_max_interval_secs: 300,
+            skip_unchanged_poll: true,
+            interactive_commands: vec![
+                "agy", "claude", "codex", "gemini", "aider", "vim", "nvim", "vi", "nano",
+                "emacs", "htop", "top", "btop", "less", "more", "man", "watch", "ssh", "mosh",
+                "tmux", "zellij", "lazygit", "tig", "k9s",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
             pty_scrollback_lines: 1000,
         }
     }
@@ -239,6 +252,7 @@ pub struct LlmConfig {
     pub api_key_env: String,
     pub title_model: String,
     pub summary_model: String,
+    pub disable_title_thinking: bool,
     pub timeout_secs: u64,
     pub temperature: f32,
     pub language: String,
@@ -253,6 +267,7 @@ impl Default for LlmConfig {
             api_key_env: "OPENAI_API_KEY".to_string(),
             title_model: "gpt-4o-mini".to_string(),
             summary_model: String::new(),
+            disable_title_thinking: true,
             timeout_secs: 25,
             temperature: 0.2,
             language: "zh-CN".to_string(),
@@ -565,6 +580,17 @@ impl Config {
             );
             set_val(
                 tbl,
+                "poll_max_interval_secs",
+                self.capture.poll_max_interval_secs as i64,
+            );
+            set_val(tbl, "skip_unchanged_poll", self.capture.skip_unchanged_poll);
+            set_str_array(
+                tbl,
+                "interactive_commands",
+                &self.capture.interactive_commands,
+            );
+            set_val(
+                tbl,
                 "pty_scrollback_lines",
                 self.capture.pty_scrollback_lines as i64,
             );
@@ -608,6 +634,11 @@ impl Config {
             set_val(tbl, "api_key_env", self.llm.api_key_env.as_str());
             set_val(tbl, "title_model", self.llm.title_model.as_str());
             set_val(tbl, "summary_model", self.llm.summary_model.as_str());
+            set_val(
+                tbl,
+                "disable_title_thinking",
+                self.llm.disable_title_thinking,
+            );
             set_val(tbl, "timeout_secs", self.llm.timeout_secs as i64);
             // Round f32 cleanly to avoid `0.20000000298023224` float noise
             let temp_rounded = ((self.llm.temperature as f64) * 100.0).round() / 100.0;
@@ -724,6 +755,10 @@ impl Config {
             "capture.poll_running_interval_secs" => {
                 self.capture.poll_running_interval_secs = value.parse()?
             }
+            "capture.poll_max_interval_secs" => {
+                self.capture.poll_max_interval_secs = value.parse()?
+            }
+            "capture.skip_unchanged_poll" => self.capture.skip_unchanged_poll = value.parse()?,
             "title.enabled" => self.title.enabled = value.parse()?,
             "title.max_width" => self.title.max_width = value.parse()?,
             "title.template" => self.title.template = value.to_string(),
@@ -735,6 +770,7 @@ impl Config {
             "llm.api_key_env" => self.llm.api_key_env = value.to_string(),
             "llm.title_model" => self.llm.title_model = value.to_string(),
             "llm.summary_model" => self.llm.summary_model = value.to_string(),
+            "llm.disable_title_thinking" => self.llm.disable_title_thinking = value.parse()?,
             "llm.language" => self.llm.language = value.to_string(),
             "redaction.enabled" => self.redaction.enabled = value.parse()?,
             "redaction.consistent_placeholders" => {
@@ -792,7 +828,11 @@ max_lines_per_cmd = 60
 head_lines = 15
 tail_lines = 35
 max_chars_per_cmd = 1800
-poll_running_interval_secs = 15
+poll_running_interval_secs = 15 # 长耗时命令初始轮询间隔 (0 = 关闭后台轮询)
+poll_max_interval_secs = 300    # 长耗时命令指数退避上限 (15s -> 60s -> 300s)
+skip_unchanged_poll = true      # 屏幕增量输出未发生变化时跳过轮询 LLM 请求
+# 长驻交互式 TUI / REPL 命令：首次满间隔后仅生成一次运行态标题，不再重复定时轮询
+interactive_commands = ["agy", "claude", "codex", "gemini", "aider", "vim", "nvim", "vi", "nano", "emacs", "htop", "top", "btop", "less", "more", "man", "watch", "ssh", "mosh", "tmux", "zellij", "lazygit", "tig", "k9s"]
 pty_scrollback_lines = 1000
 
 [title]
@@ -821,8 +861,9 @@ retention_days = 14
 base_url = "https://api.openai.com/v1"
 api_key = ""                    # 建议留空并通过环境变量注入
 api_key_env = "OPENAI_API_KEY"
-title_model = "gpt-4o-mini"     # 用于高频增量记忆与自动标题的快速轻量模型
+title_model = "gpt-4o-mini"     # 用于高频增量记忆与自动标题的快速轻量模型 (如 gpt-4o-mini / deepseek-flash)
 summary_model = ""              # 留空则复用 title_model；可配置更强模型用于 `tbrief sum`
+disable_title_thinking = true   # 高频标题与增量更新时自动关闭模型思考模式 (省 Token 且防 max_tokens 截断)
 timeout_secs = 25
 temperature = 0.2
 language = "zh-CN"

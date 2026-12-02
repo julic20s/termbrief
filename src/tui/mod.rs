@@ -357,7 +357,7 @@ fn handle_llm_tab_key(
     tx: &mpsc::UnboundedSender<AsyncUiEvent>,
     key: KeyEvent,
 ) {
-    const COUNT: usize = 9;
+    const COUNT: usize = 10;
     match key.code {
         KeyCode::Down | KeyCode::Char('j') => app.llm_idx = (app.llm_idx + 1) % COUNT,
         KeyCode::Up | KeyCode::Char('k') => app.llm_idx = (app.llm_idx + COUNT - 1) % COUNT,
@@ -380,20 +380,21 @@ fn handle_llm_tab_key(
             let forward = key.code != KeyCode::Left;
             match app.llm_idx {
                 0 => app.cycle_preset(forward),
-                6 => {
+                6 => app.draft.llm.disable_title_thinking = !app.draft.llm.disable_title_thinking,
+                7 => {
                     app.draft.llm.language = if app.draft.llm.language == "zh-CN" {
                         "en".into()
                     } else {
                         "zh-CN".into()
                     };
                 }
-                7 => {
+                8 => {
                     let delta = if forward { 0.1 } else { -0.1 };
                     app.draft.llm.temperature =
                         ((app.draft.llm.temperature + delta) * 10.0).round().clamp(0.0, 20.0)
                             / 10.0;
                 }
-                8 => {
+                9 => {
                     if forward {
                         app.draft.llm.timeout_secs = (app.draft.llm.timeout_secs + 5).min(300);
                     } else {
@@ -436,18 +437,19 @@ fn handle_llm_tab_key(
                     TextTarget::SummaryModel,
                 );
             }
-            6 => {
+            6 => app.draft.llm.disable_title_thinking = !app.draft.llm.disable_title_thinking,
+            7 => {
                 app.draft.llm.language = if app.draft.llm.language == "zh-CN" {
                     "en".into()
                 } else {
                     "zh-CN".into()
                 };
             }
-            7 => {
+            8 => {
                 let cur = format!("{:.2}", app.draft.llm.temperature);
                 app.open_text_modal("采样温度 (0.0 ~ 2.0)", &cur, false, TextTarget::Temperature);
             }
-            8 => {
+            9 => {
                 let cur = app.draft.llm.timeout_secs.to_string();
                 app.open_text_modal("请求超时秒数", &cur, false, TextTarget::TimeoutSecs);
             }
@@ -458,7 +460,7 @@ fn handle_llm_tab_key(
 }
 
 fn handle_capture_tab_key(app: &mut TuiState, key: KeyEvent) {
-    const COUNT: usize = 13;
+    const COUNT: usize = 15;
     match key.code {
         KeyCode::Down | KeyCode::Char('j') => app.capture_idx = (app.capture_idx + 1) % COUNT,
         KeyCode::Up | KeyCode::Char('k') => {
@@ -482,19 +484,27 @@ fn handle_capture_tab_key(app: &mut TuiState, key: KeyEvent) {
                     120,
                     fwd,
                 ),
-                3 => step_u64(&mut app.draft.trigger.debounce_secs, 1, 1, 30, fwd),
-                4 => app.draft.trigger.immediate_on_error = !app.draft.trigger.immediate_on_error,
-                5 => {
+                3 => step_u64(
+                    &mut app.draft.capture.poll_max_interval_secs,
+                    30,
+                    30,
+                    3600,
+                    fwd,
+                ),
+                4 => app.draft.capture.skip_unchanged_poll = !app.draft.capture.skip_unchanged_poll,
+                5 => step_u64(&mut app.draft.trigger.debounce_secs, 1, 1, 30, fwd),
+                6 => app.draft.trigger.immediate_on_error = !app.draft.trigger.immediate_on_error,
+                7 => {
                     app.draft.trigger.immediate_on_repo_change =
                         !app.draft.trigger.immediate_on_repo_change
                 }
-                6 => app.draft.trigger.skip_trivial_commands =
+                8 => app.draft.trigger.skip_trivial_commands =
                     !app.draft.trigger.skip_trivial_commands,
-                7 => step_usize(&mut app.draft.memory.max_l0_events, 5, 10, 100, fwd),
-                8 => step_usize(&mut app.draft.memory.max_l2_episodes, 10, 10, 200, fwd),
-                9 => step_u64(&mut app.draft.memory.retention_days, 1, 0, 365, fwd),
-                10 => step_u64(&mut app.draft.daemon.idle_exit_secs, 600, 0, 86400, fwd),
-                11 => {
+                9 => step_usize(&mut app.draft.memory.max_l0_events, 5, 10, 100, fwd),
+                10 => step_usize(&mut app.draft.memory.max_l2_episodes, 10, 10, 200, fwd),
+                11 => step_u64(&mut app.draft.memory.retention_days, 1, 0, 365, fwd),
+                12 => step_u64(&mut app.draft.daemon.idle_exit_secs, 600, 0, 86400, fwd),
+                13 => {
                     const LEVELS: [&str; 5] = ["error", "warn", "info", "debug", "trace"];
                     let cur = app.draft.daemon.log_level.to_ascii_lowercase();
                     let pos = LEVELS.iter().position(|&l| l == cur).unwrap_or(2);
@@ -505,7 +515,7 @@ fn handle_capture_tab_key(app: &mut TuiState, key: KeyEvent) {
                     };
                     app.draft.daemon.log_level = LEVELS[next].to_string();
                 }
-                12 => step_u64(&mut app.draft.daemon.max_log_size_mb, 5, 1, 200, fwd),
+                14 => step_u64(&mut app.draft.daemon.max_log_size_mb, 5, 1, 200, fwd),
                 _ => {}
             }
         }

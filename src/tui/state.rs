@@ -87,7 +87,7 @@ impl LlmPreset {
         let u = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
         if u == "https://api.openai.com/v1" {
             Self::OpenAi
-        } else if u == "https://api.deepseek.com/v1" {
+        } else if u.contains("api.deepseek.com") {
             Self::DeepSeek
         } else if u.contains("dashscope.aliyuncs.com") {
             Self::DashScope
@@ -112,7 +112,7 @@ impl LlmPreset {
             Self::DeepSeek => {
                 cfg.llm.base_url = "https://api.deepseek.com/v1".into();
                 cfg.llm.api_key_env = "DEEPSEEK_API_KEY".into();
-                cfg.llm.title_model = "deepseek-chat".into();
+                cfg.llm.title_model = "deepseek-flash".into();
             }
             Self::DashScope => {
                 cfg.llm.base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1".into();

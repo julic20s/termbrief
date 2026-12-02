@@ -77,10 +77,10 @@ TUI 包含五个核心工作页签（按 `1-5` 或 `Tab` 切换，`Ctrl+S` 保�
 # 示例 1：使用 OpenAI (默认读取 $OPENAI_API_KEY)
 export OPENAI_API_KEY="sk-..."
 
-# 示例 2：切换为 DeepSeek
+# 示例 2：切换为 DeepSeek (标题接口会自动关闭思考模式以节省 Token)
 tbrief config set llm.base_url "https://api.deepseek.com/v1"
 tbrief config set llm.api_key_env "DEEPSEEK_API_KEY"
-tbrief config set llm.title_model "deepseek-chat"
+tbrief config set llm.title_model "deepseek-flash"
 
 # 示例 3：切换为本地 Ollama (零数据出网)
 tbrief config set llm.base_url "http://127.0.0.1:11434/v1"

@@ -6,8 +6,10 @@ use regex::Regex;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
+use tracing::debug;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -46,6 +48,7 @@ struct ChatMessage {
 pub struct LlmClient {
     cfg: LlmConfig,
     http: reqwest::Client,
+    thinking_param_unsupported: AtomicBool,
 }
 
 impl LlmClient {
@@ -67,7 +70,11 @@ impl LlmClient {
             .build()
             .context("Failed to initialize HTTP client")?;
 
-        Ok(Self { cfg, http })
+        Ok(Self {
+            cfg,
+            http,
+            thinking_param_unsupported: AtomicBool::new(false),
+        })
     }
 
     pub fn is_configured(&self) -> bool {
@@ -143,8 +150,13 @@ impl LlmClient {
             },
         ];
 
+        let max_tokens = if self.cfg.disable_title_thinking {
+            450
+        } else {
+            2048
+        };
         let raw_reply = self
-            .chat_complete(&self.cfg.title_model, &messages, 450)
+            .chat_complete(&self.cfg.title_model, &messages, max_tokens)
             .await?;
         let parsed = parse_l1_json(&raw_reply)
             .with_context(|| format!("Failed to parse L1 JSON from model output: {}", raw_reply))?;
@@ -284,6 +296,58 @@ impl LlmClient {
             .await
     }
 
+    /// Determine provider-specific non-thinking parameter for lightweight title / L1 JSON requests.
+    /// Prevents hybrid reasoning models (such as `deepseek-flash`, `deepseek-v4-pro`, `qwen3`, `glm-4.5`)
+    /// from burning hundreds of CoT tokens or exhausting `max_tokens` before emitting JSON.
+    fn non_thinking_param(&self, model: &str) -> Option<(&'static str, Value)> {
+        if !self.cfg.disable_title_thinking
+            || self.thinking_param_unsupported.load(Ordering::Relaxed)
+        {
+            return None;
+        }
+
+        let url = self.cfg.base_url.to_ascii_lowercase();
+        let m = model.trim().to_ascii_lowercase();
+
+        // Dedicated reasoning-only models cannot disable thinking
+        if m.contains("deepseek-reasoner") || m == "r1" || m.contains("-r1") || m.contains("/r1") {
+            return None;
+        }
+
+        if url.contains("deepseek.com") || m.starts_with("deepseek-") {
+            return Some(("thinking", json!({ "type": "disabled" })));
+        }
+
+        if url.contains("dashscope.aliyuncs.com")
+            || url.contains("siliconflow.cn")
+            || m.starts_with("qwen3")
+            || m.contains("/qwen3")
+        {
+            return Some(("enable_thinking", json!(false)));
+        }
+
+        if url.contains("bigmodel.cn") || m.starts_with("glm-4.5") || m.starts_with("glm-5") {
+            return Some(("thinking", json!({ "type": "disabled" })));
+        }
+
+        if url.contains("openrouter.ai") {
+            return Some(("reasoning", json!({ "enabled": false })));
+        }
+
+        None
+    }
+
+    async fn send_chat_body(&self, body: &Value) -> Result<(reqwest::StatusCode, String)> {
+        let mut req = self.http.post(self.endpoint()).json(body);
+        if let Some(auth) = self.auth_header() {
+            req = req.header(AUTHORIZATION, auth);
+        }
+        let resp = req.send().await.context("LLM HTTP request failed")?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        Ok((status, text))
+    }
+
     async fn chat_complete(
         &self,
         model: &str,
@@ -297,7 +361,7 @@ impl LlmClient {
             );
         }
 
-        let body = json!({
+        let base_body = json!({
             "model": model,
             "messages": messages,
             "temperature": self.cfg.temperature,
@@ -305,14 +369,31 @@ impl LlmClient {
             "stream": false,
         });
 
-        let mut req = self.http.post(self.endpoint()).json(&body);
-        if let Some(auth) = self.auth_header() {
-            req = req.header(AUTHORIZATION, auth);
+        let mut body = base_body.clone();
+        let injected_key = if let Some((k, v)) = self.non_thinking_param(model) {
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert(k.to_string(), v);
+            }
+            Some(k)
+        } else {
+            None
+        };
+
+        let (mut status, mut text) = self.send_chat_body(&body).await?;
+
+        // Automatic fallback if a strict OpenAI-compatible proxy rejects vendor thinking parameters
+        if status == reqwest::StatusCode::BAD_REQUEST && injected_key.is_some() {
+            debug!(
+                "LLM endpoint returned HTTP 400 with {:?}; retrying standard OpenAI payload",
+                injected_key
+            );
+            self.thinking_param_unsupported
+                .store(true, Ordering::Relaxed);
+            let retry = self.send_chat_body(&base_body).await?;
+            status = retry.0;
+            text = retry.1;
         }
 
-        let resp = req.send().await.context("LLM HTTP request failed")?;
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
             anyhow::bail!("LLM API HTTP {}: {}", status, text);
         }
@@ -624,5 +705,41 @@ mod tests {
             res.archived_episode.as_deref(),
             Some("完成基础日志模块重构")
         );
+    }
+
+    #[test]
+    fn test_non_thinking_param_for_deepseek_flash_and_providers() {
+        let mut cfg = LlmConfig {
+            base_url: "https://api.deepseek.com/v1".into(),
+            title_model: "deepseek-flash".into(),
+            disable_title_thinking: true,
+            ..LlmConfig::default()
+        };
+        let client = LlmClient::new(cfg.clone()).unwrap();
+        assert_eq!(
+            client.non_thinking_param("deepseek-flash"),
+            Some(("thinking", json!({ "type": "disabled" })))
+        );
+        // Dedicated reasoner should not inject disabled thinking
+        assert_eq!(client.non_thinking_param("deepseek-reasoner"), None);
+
+        // DashScope Qwen hybrid thinking
+        cfg.base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1".into();
+        let qwen_client = LlmClient::new(cfg.clone()).unwrap();
+        assert_eq!(
+            qwen_client.non_thinking_param("qwen3-8b"),
+            Some(("enable_thinking", json!(false)))
+        );
+
+        // Standard OpenAI gpt-4o-mini should stay clean
+        cfg.base_url = "https://api.openai.com/v1".into();
+        let oai_client = LlmClient::new(cfg.clone()).unwrap();
+        assert_eq!(oai_client.non_thinking_param("gpt-4o-mini"), None);
+
+        // Explicitly opting out disables injection
+        cfg.base_url = "https://api.deepseek.com".into();
+        cfg.disable_title_thinking = false;
+        let disabled_client = LlmClient::new(cfg).unwrap();
+        assert_eq!(disabled_client.non_thinking_param("deepseek-flash"), None);
     }
 }

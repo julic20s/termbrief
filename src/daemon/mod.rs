@@ -26,6 +26,9 @@ struct ActiveCommand {
     omit_output: bool,
     started_at: Instant,
     last_polled_at: Instant,
+    poll_count: u32,
+    llm_poll_count: u32,
+    last_polled_output: Option<String>,
 }
 
 struct LiveSessionState {
@@ -487,6 +490,7 @@ async fn dispatch_request(state: Arc<DaemonRuntime>, req: IpcRequest) -> IpcResp
         IpcRequest::RefreshTitle { session_id } => {
             let bg = Arc::clone(&state);
             tokio::spawn(async move {
+                refresh_active_command_output(&bg, &session_id).await;
                 let _ = run_incremental_summary_job(bg, session_id, true).await;
             });
             IpcResponse::Ack
@@ -684,6 +688,9 @@ async fn handle_preexec(
             omit_output,
             started_at: now_inst,
             last_polled_at: now_inst,
+            poll_count: 0,
+            llm_poll_count: 0,
+            last_polled_output: None,
         });
     }
 
@@ -755,18 +762,14 @@ async fn handle_precmd(
             .await
             .finish_l0_event(active.event_id, exit_code, duration_ms, &safe_output)?;
 
-        let first_word = active
-            .raw_cmd
-            .split_whitespace()
-            .find(|w| !w.contains('='))
-            .unwrap_or("");
+        let base_cmd = extract_base_command(&active.raw_cmd);
         cfg.trigger.skip_trivial_commands
             && exit_code == 0
             && cfg
                 .trigger
                 .trivial_commands
                 .iter()
-                .any(|t| t == first_word)
+                .any(|t| t.eq_ignore_ascii_case(base_cmd))
     } else {
         // E.g. pure `cd` or empty Enter without an active tracked command
         true
@@ -862,6 +865,122 @@ async fn handle_precmd(
     Ok(())
 }
 
+struct DuePollCandidate {
+    session_id: String,
+    event_id: i64,
+    raw_cmd: String,
+    before_screen: Option<String>,
+    last_polled_output: Option<String>,
+}
+
+/// Extract normalized executable basename from a shell command line, skipping leading env vars
+/// and common wrapper prefixes (`sudo`, `env`, `command`, `nohup`, `time`, etc.).
+pub fn extract_base_command(raw_cmd: &str) -> &str {
+    let mut iter = raw_cmd.split_whitespace().peekable();
+    while let Some(w) = iter.peek().copied() {
+        if w.contains('=') {
+            iter.next();
+            continue;
+        }
+        if matches!(
+            w,
+            "sudo" | "env" | "command" | "builtin" | "exec" | "nohup" | "time"
+        ) {
+            iter.next();
+            while let Some(flag) = iter.peek().copied() {
+                if flag.starts_with('-') {
+                    iter.next();
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        break;
+    }
+    let cmd = iter.next().unwrap_or("");
+    cmd.rsplit('/').next().unwrap_or(cmd)
+}
+
+pub fn is_interactive_command(raw_cmd: &str, interactive_list: &[String]) -> bool {
+    let base = extract_base_command(raw_cmd);
+    if base.is_empty() {
+        return false;
+    }
+    interactive_list
+        .iter()
+        .any(|item| item.eq_ignore_ascii_case(base))
+}
+
+/// Exponential backoff interval for long-running commands (e.g. default 15s -> 60s -> 300s).
+pub fn compute_poll_interval_secs(base_secs: u64, max_secs: u64, poll_count: u32) -> u64 {
+    if base_secs == 0 {
+        return 0;
+    }
+    let effective_max = max_secs.max(base_secs);
+    let mult: u64 = match poll_count {
+        0 => 1,
+        1 => 4,
+        2 => 20,
+        _ => 4u64.saturating_pow(poll_count).max(20),
+    };
+    base_secs.saturating_mul(mult).min(effective_max)
+}
+
+/// Sync latest live screen output for an in-flight command when user manually runs `tbrief refresh`.
+async fn refresh_active_command_output(state: &DaemonRuntime, session_id: &str) {
+    let cfg = state.cfg.lock().await.clone();
+    let active_snapshot = {
+        let sessions = state.sessions.lock().await;
+        sessions.get(session_id).and_then(|s| {
+            s.active_cmd.as_ref().and_then(|a| {
+                if a.omit_output {
+                    None
+                } else {
+                    Some((a.event_id, a.raw_cmd.clone(), a.before_screen.clone()))
+                }
+            })
+        })
+    };
+    let Some((event_id, raw_cmd, before_screen)) = active_snapshot else {
+        return;
+    };
+    let Ok(Some(session_rec)) = state.store.lock().await.get_session(session_id) else {
+        return;
+    };
+    if session_rec.paused {
+        return;
+    }
+    if let Some(screen) = capture_session_screen(
+        &state.paths,
+        cfg.capture.mode,
+        session_id,
+        session_rec.term_program.as_deref(),
+        session_rec.pane_id.as_deref(),
+    )
+    .await
+    {
+        let delta = compute_screen_delta(before_screen.as_deref(), &screen, &raw_cmd);
+        let compacted = compact_command_output(&delta, &cfg.capture);
+        let redactor = state.redactor.lock().await.clone();
+        let safe_out = {
+            let mut sessions = state.sessions.lock().await;
+            if let Some(live) = sessions.get_mut(session_id) {
+                let redacted = redactor.redact(&compacted, &mut live.vault);
+                if let Some(ref mut active) = live.active_cmd {
+                    if active.event_id == event_id {
+                        active.last_polled_output = Some(redacted.clone());
+                    }
+                }
+                redacted
+            } else {
+                compacted
+            }
+        };
+        let _ = state.store.lock().await.update_l0_output(event_id, &safe_out);
+    }
+}
+
 async fn poll_long_running_commands(state: Arc<DaemonRuntime>) {
     let cfg = state.cfg.lock().await.clone();
     let poll_secs = cfg.capture.poll_running_interval_secs;
@@ -869,7 +988,7 @@ async fn poll_long_running_commands(state: Arc<DaemonRuntime>) {
         return;
     }
 
-    let due_sessions: Vec<(String, i64, String, Option<String>, bool)> = {
+    let due_sessions: Vec<DuePollCandidate> = {
         let mut sessions = state.sessions.lock().await;
         let mut due = Vec::new();
         for (sid, live) in sessions.iter_mut() {
@@ -877,55 +996,103 @@ async fn poll_long_running_commands(state: Arc<DaemonRuntime>) {
                 continue;
             }
             if let Some(ref mut active) = live.active_cmd {
+                if active.omit_output {
+                    continue;
+                }
+                // Long-lived interactive TUIs (e.g. agy, vim, ssh, htop, claude) only trigger
+                // one initial running-title update, then skip periodic background polling.
+                if is_interactive_command(&active.raw_cmd, &cfg.capture.interactive_commands)
+                    && active.llm_poll_count >= 1
+                {
+                    continue;
+                }
+
+                let required_secs = compute_poll_interval_secs(
+                    poll_secs,
+                    cfg.capture.poll_max_interval_secs,
+                    active.poll_count,
+                );
                 if active.started_at.elapsed() >= Duration::from_secs(poll_secs)
-                    && active.last_polled_at.elapsed() >= Duration::from_secs(poll_secs)
+                    && active.last_polled_at.elapsed() >= Duration::from_secs(required_secs)
                 {
                     active.last_polled_at = Instant::now();
-                    due.push((
-                        sid.clone(),
-                        active.event_id,
-                        active.raw_cmd.clone(),
-                        active.before_screen.clone(),
-                        active.omit_output,
-                    ));
+                    active.poll_count = active.poll_count.saturating_add(1);
+                    due.push(DuePollCandidate {
+                        session_id: sid.clone(),
+                        event_id: active.event_id,
+                        raw_cmd: active.raw_cmd.clone(),
+                        before_screen: active.before_screen.clone(),
+                        last_polled_output: active.last_polled_output.clone(),
+                    });
                 }
             }
         }
         due
     };
 
-    for (sid, event_id, raw_cmd, before_screen, omit_output) in due_sessions {
-        let Ok(Some(session_rec)) = state.store.lock().await.get_session(&sid) else {
+    for cand in due_sessions {
+        let Ok(Some(session_rec)) = state.store.lock().await.get_session(&cand.session_id) else {
             continue;
         };
         if session_rec.paused {
             continue;
         }
-        if !omit_output {
-            if let Some(screen) = capture_session_screen(
-                &state.paths,
-                cfg.capture.mode,
-                &sid,
-                session_rec.term_program.as_deref(),
-                session_rec.pane_id.as_deref(),
-            )
-            .await
-            {
-                let delta = compute_screen_delta(before_screen.as_deref(), &screen, &raw_cmd);
-                let compacted = compact_command_output(&delta, &cfg.capture);
-                let redactor = state.redactor.lock().await.clone();
-                let safe_out = {
-                    let mut sessions = state.sessions.lock().await;
-                    if let Some(live) = sessions.get_mut(&sid) {
-                        redactor.redact(&compacted, &mut live.vault)
-                    } else {
-                        compacted
+
+        let safe_out = if let Some(screen) = capture_session_screen(
+            &state.paths,
+            cfg.capture.mode,
+            &cand.session_id,
+            session_rec.term_program.as_deref(),
+            session_rec.pane_id.as_deref(),
+        )
+        .await
+        {
+            let delta =
+                compute_screen_delta(cand.before_screen.as_deref(), &screen, &cand.raw_cmd);
+            let compacted = compact_command_output(&delta, &cfg.capture);
+            let redactor = state.redactor.lock().await.clone();
+            let mut sessions = state.sessions.lock().await;
+            if let Some(live) = sessions.get_mut(&cand.session_id) {
+                redactor.redact(&compacted, &mut live.vault)
+            } else {
+                compacted
+            }
+        } else {
+            String::new()
+        };
+
+        if cfg.capture.skip_unchanged_poll
+            && cand.last_polled_output.as_deref() == Some(safe_out.as_str())
+        {
+            debug!(
+                "[{}] poll_skipped | screen output unchanged (chars={})",
+                cand.session_id,
+                safe_out.len()
+            );
+            continue;
+        }
+
+        if !safe_out.is_empty() {
+            let _ = state
+                .store
+                .lock()
+                .await
+                .update_l0_output(cand.event_id, &safe_out);
+        }
+
+        {
+            let mut sessions = state.sessions.lock().await;
+            if let Some(live) = sessions.get_mut(&cand.session_id) {
+                if let Some(ref mut active) = live.active_cmd {
+                    if active.event_id == cand.event_id {
+                        active.last_polled_output = Some(safe_out);
+                        active.llm_poll_count = active.llm_poll_count.saturating_add(1);
                     }
-                };
-                let _ = state.store.lock().await.update_l0_output(event_id, &safe_out);
+                }
             }
         }
-        let _ = run_incremental_summary_job(Arc::clone(&state), sid, false).await;
+
+        let _ = run_incremental_summary_job(Arc::clone(&state), cand.session_id, false).await;
     }
 }
 
@@ -1168,6 +1335,48 @@ fn read_head_branch(head_file: &std::path::Path) -> Option<String> {
         Some(trimmed[..7].to_string())
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::CaptureConfig;
+
+    #[test]
+    fn test_extract_base_command_and_interactive_detection() {
+        let cfg = CaptureConfig::default();
+        assert_eq!(extract_base_command("agy"), "agy");
+        assert_eq!(extract_base_command("agy --resume"), "agy");
+        assert_eq!(
+            extract_base_command("RUST_LOG=debug /usr/local/bin/agy chat"),
+            "agy"
+        );
+        assert_eq!(extract_base_command("sudo -E htop -d 5"), "htop");
+        assert_eq!(
+            extract_base_command("env TERM=xterm-256color nvim src/main.rs"),
+            "nvim"
+        );
+        assert!(is_interactive_command("agy", &cfg.interactive_commands));
+        assert!(is_interactive_command(
+            "ssh -p 2222 user@host",
+            &cfg.interactive_commands
+        ));
+        assert!(!is_interactive_command(
+            "cargo test --workspace",
+            &cfg.interactive_commands
+        ));
+    }
+
+    #[test]
+    fn test_exponential_poll_backoff() {
+        assert_eq!(compute_poll_interval_secs(0, 300, 0), 0);
+        assert_eq!(compute_poll_interval_secs(15, 300, 0), 15);
+        assert_eq!(compute_poll_interval_secs(15, 300, 1), 60);
+        assert_eq!(compute_poll_interval_secs(15, 300, 2), 300);
+        assert_eq!(compute_poll_interval_secs(15, 300, 10), 300);
+        // When max_secs < base_secs, clamp to base_secs
+        assert_eq!(compute_poll_interval_secs(30, 10, 2), 30);
     }
 }
 
