@@ -1,0 +1,958 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, Value};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CaptureMode {
+    /// Prefer native multiplexer/terminal APIs (tmux/WezTerm/Kitty/Zellij),
+    /// use PTY buffer if inside `tbrief wrap`, otherwise fall back to command telemetry.
+    #[default]
+    Auto,
+    /// Automatically wrap interactive shell sessions in the built-in transparent VT100 PTY proxy
+    /// when no native multiplexer capture API is present.
+    Pty,
+    /// Only use native multiplexer/terminal capture APIs; bare terminals use telemetry only.
+    Multiplexer,
+    /// Never capture command stdout/stderr; only record command text, cwd, git branch, exit code, and duration.
+    Telemetry,
+}
+
+impl CaptureMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Pty => "pty",
+            Self::Multiplexer => "multiplexer",
+            Self::Telemetry => "telemetry",
+        }
+    }
+
+    pub fn next(&self) -> Self {
+        match self {
+            Self::Auto => Self::Pty,
+            Self::Pty => Self::Multiplexer,
+            Self::Multiplexer => Self::Telemetry,
+            Self::Telemetry => Self::Auto,
+        }
+    }
+
+    pub fn prev(&self) -> Self {
+        match self {
+            Self::Auto => Self::Telemetry,
+            Self::Pty => Self::Auto,
+            Self::Multiplexer => Self::Pty,
+            Self::Telemetry => Self::Multiplexer,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub capture: CaptureConfig,
+    pub title: TitleConfig,
+    pub trigger: TriggerConfig,
+    pub memory: MemoryConfig,
+    pub llm: LlmConfig,
+    pub redaction: RedactionConfig,
+    pub daemon: DaemonConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            capture: CaptureConfig::default(),
+            title: TitleConfig::default(),
+            trigger: TriggerConfig::default(),
+            memory: MemoryConfig::default(),
+            llm: LlmConfig::default(),
+            redaction: RedactionConfig::default(),
+            daemon: DaemonConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CaptureConfig {
+    pub mode: CaptureMode,
+    pub max_lines_per_cmd: usize,
+    pub head_lines: usize,
+    pub tail_lines: usize,
+    pub max_chars_per_cmd: usize,
+    pub poll_running_interval_secs: u64,
+    pub pty_scrollback_lines: usize,
+}
+
+impl Default for CaptureConfig {
+    fn default() -> Self {
+        Self {
+            mode: CaptureMode::Auto,
+            max_lines_per_cmd: 60,
+            head_lines: 15,
+            tail_lines: 35,
+            max_chars_per_cmd: 1800,
+            poll_running_interval_secs: 15,
+            pty_scrollback_lines: 1000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TmuxTarget {
+    Window,
+    Pane,
+    #[default]
+    Both,
+    UserVar,
+}
+
+impl TmuxTarget {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Window => "window",
+            Self::Pane => "pane",
+            Self::Both => "both",
+            Self::UserVar => "uservar",
+        }
+    }
+
+    pub fn next(&self) -> Self {
+        match self {
+            Self::Both => Self::Window,
+            Self::Window => Self::Pane,
+            Self::Pane => Self::UserVar,
+            Self::UserVar => Self::Both,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TmuxMultiPaneStrategy {
+    #[default]
+    Active,
+    Merge,
+}
+
+impl TmuxMultiPaneStrategy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Merge => "merge",
+        }
+    }
+
+    pub fn toggle(&self) -> Self {
+        match self {
+            Self::Active => Self::Merge,
+            Self::Merge => Self::Active,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TitleConfig {
+    pub enabled: bool,
+    pub max_width: usize,
+    pub template: String,
+    pub show_status_icon: bool,
+    pub tmux_target: TmuxTarget,
+    pub tmux_multi_pane: TmuxMultiPaneStrategy,
+}
+
+impl Default for TitleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_width: 28,
+            template: "{icon} {title}".to_string(),
+            show_status_icon: true,
+            tmux_target: TmuxTarget::Both,
+            tmux_multi_pane: TmuxMultiPaneStrategy::Active,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TriggerConfig {
+    pub debounce_secs: u64,
+    pub min_commands: usize,
+    pub immediate_on_error: bool,
+    pub immediate_on_repo_change: bool,
+    pub skip_trivial_commands: bool,
+    pub trivial_commands: Vec<String>,
+}
+
+impl Default for TriggerConfig {
+    fn default() -> Self {
+        Self {
+            debounce_secs: 4,
+            min_commands: 1,
+            immediate_on_error: true,
+            immediate_on_repo_change: true,
+            skip_trivial_commands: true,
+            trivial_commands: vec![
+                "ls", "ll", "la", "l", "pwd", "clear", "cls", "history", "tbrief", "tbr", "exit",
+                "fg", "bg", "jobs", "true", "false", "whoami", "date",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MemoryConfig {
+    /// Maximum unsummarized events kept in L0 ring buffer per session.
+    pub max_l0_events: usize,
+    /// Maximum episodic milestones retained in L2 per session.
+    pub max_l2_episodes: usize,
+    /// Automatically clean up inactive sessions older than N days from SQLite.
+    pub retention_days: u64,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            max_l0_events: 25,
+            max_l2_episodes: 50,
+            retention_days: 14,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LlmConfig {
+    pub base_url: String,
+    pub api_key: String,
+    pub api_key_env: String,
+    pub title_model: String,
+    pub summary_model: String,
+    pub timeout_secs: u64,
+    pub temperature: f32,
+    pub language: String,
+    pub extra_headers: HashMap<String, String>,
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        Self {
+            base_url: "https://api.openai.com/v1".to_string(),
+            api_key: String::new(),
+            api_key_env: "OPENAI_API_KEY".to_string(),
+            title_model: "gpt-4o-mini".to_string(),
+            summary_model: String::new(),
+            timeout_secs: 25,
+            temperature: 0.2,
+            language: "zh-CN".to_string(),
+            extra_headers: HashMap::new(),
+        }
+    }
+}
+
+impl LlmConfig {
+    pub fn resolve_api_key(&self) -> Option<String> {
+        if !self.api_key.trim().is_empty() {
+            return Some(self.api_key.trim().to_string());
+        }
+        if !self.api_key_env.trim().is_empty() {
+            if let Ok(val) = std::env::var(self.api_key_env.trim()) {
+                if !val.trim().is_empty() {
+                    return Some(val.trim().to_string());
+                }
+            }
+        }
+        if let Ok(val) = std::env::var("TERMBRIEF_API_KEY") {
+            if !val.trim().is_empty() {
+                return Some(val.trim().to_string());
+            }
+        }
+        None
+    }
+
+    pub fn effective_summary_model(&self) -> &str {
+        if self.summary_model.trim().is_empty() {
+            &self.title_model
+        } else {
+            self.summary_model.trim()
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomRedactionRule {
+    pub name: String,
+    pub pattern: String,
+    #[serde(default)]
+    pub placeholder: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RedactionConfig {
+    pub enabled: bool,
+    pub consistent_placeholders: bool,
+    pub redact_api_keys: bool,
+    pub redact_cli_secrets: bool,
+    pub redact_env_values: bool,
+    pub redact_high_entropy: bool,
+    pub redact_ips: bool,
+    pub redact_private_ips_only: bool,
+    pub redact_emails: bool,
+    pub redact_home_dir: bool,
+    pub entropy_min_len: usize,
+    pub entropy_threshold: f64,
+    pub sensitive_env_patterns: Vec<String>,
+    pub env_value_min_len: usize,
+    pub ignore_leading_space: bool,
+    pub ignored_commands: Vec<String>,
+    pub ignored_dirs: Vec<String>,
+    pub allow_patterns: Vec<String>,
+    pub custom_rules: Vec<CustomRedactionRule>,
+}
+
+impl Default for RedactionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            consistent_placeholders: true,
+            redact_api_keys: true,
+            redact_cli_secrets: true,
+            redact_env_values: true,
+            redact_high_entropy: true,
+            redact_ips: false,
+            redact_private_ips_only: false,
+            redact_emails: false,
+            redact_home_dir: true,
+            entropy_min_len: 20,
+            entropy_threshold: 4.2,
+            sensitive_env_patterns: vec![
+                "*KEY*",
+                "*TOKEN*",
+                "*SECRET*",
+                "*PASS*",
+                "*CREDENTIAL*",
+                "*AUTH*",
+                "*COOKIE*",
+                "*PRIVATE*",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            env_value_min_len: 8,
+            ignore_leading_space: true,
+            ignored_commands: vec![
+                "pass *",
+                "gpg *",
+                "vault *",
+                "*cat *.env*",
+                "*less *.env*",
+                "*more *.env*",
+                "*vim *.env*",
+                "*nvim *.env*",
+                "*nano *.env*",
+                "*cat *id_rsa*",
+                "*cat *id_ed25519*",
+                "*cat *id_ecdsa*",
+                "*kubectl*get*secret*-o*",
+                "*security find-*-password*",
+                "*aws sts get-*",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            ignored_dirs: vec!["~/.ssh".to_string(), "~/.gnupg".to_string()],
+            allow_patterns: Vec::new(),
+            custom_rules: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DaemonConfig {
+    /// Automatically exit the background daemon after N seconds of complete inactivity (0 = never).
+    pub idle_exit_secs: u64,
+    pub log_level: String,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            idle_exit_secs: 7200,
+            log_level: "info".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AppPaths {
+    pub config_file: PathBuf,
+    pub data_dir: PathBuf,
+    pub db_file: PathBuf,
+    pub runtime_dir: PathBuf,
+    pub socket_file: PathBuf,
+    pub log_file: PathBuf,
+}
+
+impl AppPaths {
+    pub fn resolve() -> Self {
+        let config_dir = std::env::var_os("TERMBRIEF_CONFIG_DIR")
+            .map(PathBuf::from)
+            .or_else(|| dirs::config_dir().map(|d| d.join("termbrief")))
+            .unwrap_or_else(|| PathBuf::from("/tmp/termbrief-config"));
+
+        let data_dir = std::env::var_os("TERMBRIEF_DATA_DIR")
+            .map(PathBuf::from)
+            .or_else(|| dirs::data_local_dir().map(|d| d.join("termbrief")))
+            .unwrap_or_else(|| PathBuf::from("/tmp/termbrief-data"));
+
+        let uid = unsafe { libc::getuid() };
+        let runtime_dir = std::env::var_os("TERMBRIEF_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .or_else(|| dirs::runtime_dir().map(|d| d.join("termbrief")))
+            .unwrap_or_else(|| std::env::temp_dir().join(format!("termbrief-{}", uid)));
+
+        let socket_file = std::env::var_os("TERMBRIEF_SOCKET_PATH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| runtime_dir.join("tbriefd.sock"));
+
+        Self {
+            config_file: config_dir.join("config.toml"),
+            db_file: data_dir.join("memory.db"),
+            log_file: data_dir.join("daemon.log"),
+            data_dir,
+            runtime_dir,
+            socket_file,
+        }
+    }
+
+    pub fn ensure_dirs(&self) -> Result<()> {
+        if let Some(parent) = self.config_file.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("Failed to create config dir {:?}", parent))?;
+        }
+        fs::create_dir_all(&self.data_dir)
+            .with_context(|| format!("Failed to create data dir {:?}", self.data_dir))?;
+        fs::create_dir_all(&self.runtime_dir)
+            .with_context(|| format!("Failed to create runtime dir {:?}", self.runtime_dir))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.runtime_dir, fs::Permissions::from_mode(0o700));
+            let _ = fs::set_permissions(&self.data_dir, fs::Permissions::from_mode(0o700));
+        }
+        Ok(())
+    }
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self> {
+        let mut cfg = Self::load_file_only(path)?;
+
+        // Environment variable overrides for ergonomic `.zshrc` / shell config usage
+        if let Ok(mode) = std::env::var("TERMBRIEF_CAPTURE_MODE") {
+            match mode.trim().to_ascii_lowercase().as_str() {
+                "auto" => cfg.capture.mode = CaptureMode::Auto,
+                "pty" => cfg.capture.mode = CaptureMode::Pty,
+                "multiplexer" => cfg.capture.mode = CaptureMode::Multiplexer,
+                "telemetry" => cfg.capture.mode = CaptureMode::Telemetry,
+                _ => {}
+            }
+        }
+        if let Ok(url) = std::env::var("TERMBRIEF_BASE_URL") {
+            if !url.trim().is_empty() {
+                cfg.llm.base_url = url.trim().to_string();
+            }
+        }
+        if let Ok(model) = std::env::var("TERMBRIEF_MODEL") {
+            if !model.trim().is_empty() {
+                cfg.llm.title_model = model.trim().to_string();
+            }
+        }
+        if let Ok(summary_model) = std::env::var("TERMBRIEF_SUMMARY_MODEL") {
+            if !summary_model.trim().is_empty() {
+                cfg.llm.summary_model = summary_model.trim().to_string();
+            }
+        }
+
+        Ok(cfg)
+    }
+
+    /// Load configuration strictly from the TOML file (or default if missing), without env overrides.
+    pub fn load_file_only(path: &Path) -> Result<Self> {
+        if path.exists() {
+            let content = fs::read_to_string(path)
+                .with_context(|| format!("Failed to read config file {:?}", path))?;
+            toml::from_str::<Config>(&content)
+                .with_context(|| format!("Failed to parse TOML config {:?}", path))
+        } else {
+            Ok(Config::default())
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let url = self.llm.base_url.trim();
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            anyhow::bail!("llm.base_url 必须以 http:// 或 https:// 开头");
+        }
+        if self.llm.title_model.trim().is_empty() {
+            anyhow::bail!("llm.title_model 不能为空");
+        }
+        if !(0.0..=2.0).contains(&self.llm.temperature) {
+            anyhow::bail!("llm.temperature 需在 0.0 ~ 2.0 范围内");
+        }
+        if self.title.max_width < 8 {
+            anyhow::bail!("title.max_width 至少为 8");
+        }
+        crate::redactor::RedactorEngine::new(self.redaction.clone())?;
+        Ok(())
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        self.save_preserving_comments(path)
+    }
+
+    /// Save configuration atomically while preserving existing block & inline comments in `config.toml`.
+    pub fn save_preserving_comments(&self, path: &Path) -> Result<()> {
+        self.validate()?;
+
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let base_text = if path.exists() {
+            fs::read_to_string(path).unwrap_or_else(|_| Self::default_commented_toml().to_string())
+        } else {
+            Self::default_commented_toml().to_string()
+        };
+
+        let mut doc = base_text
+            .parse::<DocumentMut>()
+            .unwrap_or_else(|_| Self::default_commented_toml().parse::<DocumentMut>().unwrap());
+
+        {
+            let tbl = ensure_table(&mut doc, "capture");
+            set_val(tbl, "mode", self.capture.mode.as_str());
+            set_val(tbl, "max_lines_per_cmd", self.capture.max_lines_per_cmd as i64);
+            set_val(tbl, "head_lines", self.capture.head_lines as i64);
+            set_val(tbl, "tail_lines", self.capture.tail_lines as i64);
+            set_val(tbl, "max_chars_per_cmd", self.capture.max_chars_per_cmd as i64);
+            set_val(
+                tbl,
+                "poll_running_interval_secs",
+                self.capture.poll_running_interval_secs as i64,
+            );
+            set_val(
+                tbl,
+                "pty_scrollback_lines",
+                self.capture.pty_scrollback_lines as i64,
+            );
+        }
+
+        {
+            let tbl = ensure_table(&mut doc, "title");
+            set_val(tbl, "enabled", self.title.enabled);
+            set_val(tbl, "max_width", self.title.max_width as i64);
+            set_val(tbl, "template", self.title.template.as_str());
+            set_val(tbl, "show_status_icon", self.title.show_status_icon);
+            set_val(tbl, "tmux_target", self.title.tmux_target.as_str());
+            set_val(tbl, "tmux_multi_pane", self.title.tmux_multi_pane.as_str());
+        }
+
+        {
+            let tbl = ensure_table(&mut doc, "trigger");
+            set_val(tbl, "debounce_secs", self.trigger.debounce_secs as i64);
+            set_val(tbl, "min_commands", self.trigger.min_commands as i64);
+            set_val(tbl, "immediate_on_error", self.trigger.immediate_on_error);
+            set_val(
+                tbl,
+                "immediate_on_repo_change",
+                self.trigger.immediate_on_repo_change,
+            );
+            set_val(tbl, "skip_trivial_commands", self.trigger.skip_trivial_commands);
+            set_str_array(tbl, "trivial_commands", &self.trigger.trivial_commands);
+        }
+
+        {
+            let tbl = ensure_table(&mut doc, "memory");
+            set_val(tbl, "max_l0_events", self.memory.max_l0_events as i64);
+            set_val(tbl, "max_l2_episodes", self.memory.max_l2_episodes as i64);
+            set_val(tbl, "retention_days", self.memory.retention_days as i64);
+        }
+
+        {
+            let tbl = ensure_table(&mut doc, "llm");
+            set_val(tbl, "base_url", self.llm.base_url.as_str());
+            set_val(tbl, "api_key", self.llm.api_key.as_str());
+            set_val(tbl, "api_key_env", self.llm.api_key_env.as_str());
+            set_val(tbl, "title_model", self.llm.title_model.as_str());
+            set_val(tbl, "summary_model", self.llm.summary_model.as_str());
+            set_val(tbl, "timeout_secs", self.llm.timeout_secs as i64);
+            // Round f32 cleanly to avoid `0.20000000298023224` float noise
+            let temp_rounded = ((self.llm.temperature as f64) * 100.0).round() / 100.0;
+            set_val(tbl, "temperature", temp_rounded);
+            set_val(tbl, "language", self.llm.language.as_str());
+            if !self.llm.extra_headers.is_empty() {
+                let mut hdr_tbl = toml_edit::InlineTable::new();
+                for (k, v) in &self.llm.extra_headers {
+                    hdr_tbl.insert(k, Value::from(v.as_str()));
+                }
+                set_val(tbl, "extra_headers", Value::InlineTable(hdr_tbl));
+            }
+        }
+
+        {
+            let tbl = ensure_table(&mut doc, "redaction");
+            set_val(tbl, "enabled", self.redaction.enabled);
+            set_val(
+                tbl,
+                "consistent_placeholders",
+                self.redaction.consistent_placeholders,
+            );
+            set_val(tbl, "redact_api_keys", self.redaction.redact_api_keys);
+            set_val(tbl, "redact_cli_secrets", self.redaction.redact_cli_secrets);
+            set_val(tbl, "redact_env_values", self.redaction.redact_env_values);
+            set_val(tbl, "redact_high_entropy", self.redaction.redact_high_entropy);
+            set_val(tbl, "redact_ips", self.redaction.redact_ips);
+            set_val(
+                tbl,
+                "redact_private_ips_only",
+                self.redaction.redact_private_ips_only,
+            );
+            set_val(tbl, "redact_emails", self.redaction.redact_emails);
+            set_val(tbl, "redact_home_dir", self.redaction.redact_home_dir);
+            set_val(tbl, "entropy_min_len", self.redaction.entropy_min_len as i64);
+            let ent_rounded = (self.redaction.entropy_threshold * 100.0).round() / 100.0;
+            set_val(tbl, "entropy_threshold", ent_rounded);
+            set_str_array(
+                tbl,
+                "sensitive_env_patterns",
+                &self.redaction.sensitive_env_patterns,
+            );
+            set_val(
+                tbl,
+                "env_value_min_len",
+                self.redaction.env_value_min_len as i64,
+            );
+            set_val(
+                tbl,
+                "ignore_leading_space",
+                self.redaction.ignore_leading_space,
+            );
+            set_str_array(tbl, "ignored_commands", &self.redaction.ignored_commands);
+            set_str_array(tbl, "ignored_dirs", &self.redaction.ignored_dirs);
+            set_str_array(tbl, "allow_patterns", &self.redaction.allow_patterns);
+
+            if self.redaction.custom_rules.is_empty() {
+                tbl.remove("custom_rules");
+            } else {
+                let mut aot = ArrayOfTables::new();
+                for r in &self.redaction.custom_rules {
+                    let mut rt = Table::new();
+                    rt["name"] = toml_edit::value(r.name.as_str());
+                    rt["pattern"] = toml_edit::value(r.pattern.as_str());
+                    if let Some(ref ph) = r.placeholder {
+                        if !ph.trim().is_empty() {
+                            rt["placeholder"] = toml_edit::value(ph.as_str());
+                        }
+                    }
+                    aot.push(rt);
+                }
+                tbl.insert("custom_rules", Item::ArrayOfTables(aot));
+            }
+        }
+
+        {
+            let tbl = ensure_table(&mut doc, "daemon");
+            set_val(tbl, "idle_exit_secs", self.daemon.idle_exit_secs as i64);
+            set_val(tbl, "log_level", self.daemon.log_level.as_str());
+        }
+
+        let serialized = doc.to_string();
+        let tmp_path = path.with_extension(format!("toml.tmp.{}", std::process::id()));
+        fs::write(&tmp_path, serialized.as_bytes())
+            .with_context(|| format!("Failed to write temp config {:?}", tmp_path))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+        }
+        fs::rename(&tmp_path, path)
+            .with_context(|| format!("Failed to atomically replace config {:?}", path))?;
+
+        Ok(())
+    }
+
+    /// Update well-known dotted configuration keys via `tbrief config set <key> <value>`.
+    pub fn set_key(&mut self, key: &str, value: &str) -> Result<()> {
+        match key {
+            "capture.mode" => {
+                self.capture.mode = match value.to_ascii_lowercase().as_str() {
+                    "auto" => CaptureMode::Auto,
+                    "pty" => CaptureMode::Pty,
+                    "multiplexer" => CaptureMode::Multiplexer,
+                    "telemetry" => CaptureMode::Telemetry,
+                    _ => anyhow::bail!(
+                        "Invalid capture.mode '{}': expected auto | pty | multiplexer | telemetry",
+                        value
+                    ),
+                };
+            }
+            "capture.max_lines_per_cmd" => self.capture.max_lines_per_cmd = value.parse()?,
+            "capture.poll_running_interval_secs" => {
+                self.capture.poll_running_interval_secs = value.parse()?
+            }
+            "title.enabled" => self.title.enabled = value.parse()?,
+            "title.max_width" => self.title.max_width = value.parse()?,
+            "title.template" => self.title.template = value.to_string(),
+            "title.show_status_icon" => self.title.show_status_icon = value.parse()?,
+            "trigger.debounce_secs" => self.trigger.debounce_secs = value.parse()?,
+            "trigger.min_commands" => self.trigger.min_commands = value.parse()?,
+            "llm.base_url" => self.llm.base_url = value.to_string(),
+            "llm.api_key" => self.llm.api_key = value.to_string(),
+            "llm.api_key_env" => self.llm.api_key_env = value.to_string(),
+            "llm.title_model" => self.llm.title_model = value.to_string(),
+            "llm.summary_model" => self.llm.summary_model = value.to_string(),
+            "llm.language" => self.llm.language = value.to_string(),
+            "redaction.enabled" => self.redaction.enabled = value.parse()?,
+            "redaction.consistent_placeholders" => {
+                self.redaction.consistent_placeholders = value.parse()?
+            }
+            "redaction.redact_api_keys" => self.redaction.redact_api_keys = value.parse()?,
+            "redaction.redact_cli_secrets" => self.redaction.redact_cli_secrets = value.parse()?,
+            "redaction.redact_env_values" => self.redaction.redact_env_values = value.parse()?,
+            "redaction.redact_high_entropy" => {
+                self.redaction.redact_high_entropy = value.parse()?
+            }
+            "redaction.redact_ips" => self.redaction.redact_ips = value.parse()?,
+            "redaction.redact_private_ips_only" => {
+                self.redaction.redact_private_ips_only = value.parse()?
+            }
+            "redaction.redact_emails" => self.redaction.redact_emails = value.parse()?,
+            "redaction.redact_home_dir" => self.redaction.redact_home_dir = value.parse()?,
+            "redaction.entropy_min_len" => self.redaction.entropy_min_len = value.parse()?,
+            "redaction.entropy_threshold" => self.redaction.entropy_threshold = value.parse()?,
+            "redaction.ignore_leading_space" => {
+                self.redaction.ignore_leading_space = value.parse()?
+            }
+            _ => anyhow::bail!(
+                "Unsupported config key '{}'. Use `tbrief config` TUI or edit config.toml directly.",
+                key
+            ),
+        }
+        Ok(())
+    }
+
+    pub fn default_commented_toml() -> &'static str {
+        r#"# termbrief (CLI: tbrief) 配置文件
+# 权限建议保持 0600 (tbrief config init 会自动设置)
+
+[capture]
+# 终端内容采集模式:
+# - "auto"        : 优先使用 tmux/WezTerm/Kitty/Zellij 原生屏幕采集；若在 tbrief wrap 内则读取 PTY 缓冲；裸终端降级为命令元数据
+# - "pty"         : 在无原生 API 的普通终端下，自动通过内置透明 VT100 PTY 代理启动 Shell，捕获完整 stdout/stderr
+# - "multiplexer" : 仅使用终端复用器/模拟器原生接口，普通终端仅采集命令元数据
+# - "telemetry"   : 零输出采集模式，仅采集 命令原文 + 目录 + Git分支 + 退出码 + 耗时
+mode = "auto"
+max_lines_per_cmd = 60
+head_lines = 15
+tail_lines = 35
+max_chars_per_cmd = 1800
+poll_running_interval_secs = 15
+pty_scrollback_lines = 1000
+
+[title]
+enabled = true
+max_width = 28                  # 中英文感知显示宽度上限 (中文占2字符宽)
+template = "{icon} {title}"     # 占位符: {icon}, {title}, {status}
+show_status_icon = true
+tmux_target = "both"            # "window" | "pane" | "both" | "uservar"
+tmux_multi_pane = "active"      # "active" | "merge"
+
+[trigger]
+debounce_secs = 4               # 连续执行命令防抖秒数
+min_commands = 1
+immediate_on_error = true
+immediate_on_repo_change = true
+skip_trivial_commands = true
+trivial_commands = ["ls", "ll", "la", "l", "pwd", "clear", "cls", "history", "tbrief", "tbr", "exit", "fg", "bg", "jobs", "true", "false", "whoami", "date"]
+
+[memory]
+max_l0_events = 25
+max_l2_episodes = 50
+retention_days = 14
+
+[llm]
+# 支持任意 OpenAI 兼容接口 (OpenAI / DeepSeek / 通义千问 / SiliconFlow / OpenRouter / 本地 Ollama)
+base_url = "https://api.openai.com/v1"
+api_key = ""                    # 建议留空并通过环境变量注入
+api_key_env = "OPENAI_API_KEY"
+title_model = "gpt-4o-mini"     # 用于高频增量记忆与自动标题的快速轻量模型
+summary_model = ""              # 留空则复用 title_model；可配置更强模型用于 `tbrief sum`
+timeout_secs = 25
+temperature = 0.2
+language = "zh-CN"
+
+[redaction]
+enabled = true
+# 同一会话内将相同敏感串映射为稳定编号 (如 <SECRET_1>, <IP_1>)，保留排障因果拓扑
+consistent_placeholders = true
+
+# 内置脱敏模块开关
+redact_api_keys = true          # OpenAI/Anthropic/AWS/GitHub/GitLab/Slack/Google/JWT/PEM私钥
+redact_cli_secrets = true       # --password / --token / Authorization: Bearer / URL内嵌密码 / KEY=VALUE
+redact_env_values = true        # 纯内存匹配当前环境中的敏感环境变量值
+redact_high_entropy = true      # 香农信息熵检测未知随机密钥串
+redact_ips = false              # 是否脱敏 IPv4 地址
+redact_private_ips_only = false # 开启 redact_ips 时是否仅脱敏内网地址 (10.x / 172.16-31.x / 192.168.x)
+redact_emails = false           # 是否脱敏邮箱地址
+redact_home_dir = true          # 将当前用户家目录替换为 ~
+
+# 高熵检测阈值
+entropy_min_len = 20
+entropy_threshold = 4.2
+
+# 环境变量名敏感通配规则
+sensitive_env_patterns = ["*KEY*", "*TOKEN*", "*SECRET*", "*PASS*", "*CREDENTIAL*", "*AUTH*", "*COOKIE*", "*PRIVATE*"]
+env_value_min_len = 8
+
+# 零采集阻断区
+ignore_leading_space = true     # 以空格开头的命令跳过采集 (符合 Zsh HIST_IGNORE_SPACE 习惯)
+ignored_commands = [
+    "pass *",
+    "gpg *",
+    "vault *",
+    "*cat *.env*",
+    "*less *.env*",
+    "*more *.env*",
+    "*vim *.env*",
+    "*nvim *.env*",
+    "*nano *.env*",
+    "*cat *id_rsa*",
+    "*cat *id_ed25519*",
+    "*cat *id_ecdsa*",
+    "*kubectl*get*secret*-o*",
+    "*security find-*-password*",
+    "*aws sts get-*",
+]
+ignored_dirs = ["~/.ssh", "~/.gnupg"]
+
+# 白名单正则 (匹配到的 token 不会被高熵或内置规则误伤)
+allow_patterns = []
+
+# 自定义脱敏正则规则示例:
+# [[redaction.custom_rules]]
+# name = "CORP_HOST"
+# pattern = "[a-z0-9-]+\\.internal\\.corp\\.com"
+# placeholder = "CORP_HOST"
+
+[daemon]
+idle_exit_secs = 7200
+log_level = "info"
+"#
+    }
+}
+
+fn ensure_table<'a>(doc: &'a mut DocumentMut, name: &str) -> &'a mut Table {
+    if !doc.contains_table(name) {
+        doc[name] = Item::Table(Table::new());
+    }
+    doc[name].as_table_mut().expect("table item")
+}
+
+/// Update a scalar/value entry in a TOML table while preserving any existing inline trailing comment.
+fn set_val<V: Into<Value>>(tbl: &mut Table, key: &str, new_val: V) {
+    let mut val = new_val.into();
+    if let Some(existing_val) = tbl.get_mut(key).and_then(|item| item.as_value_mut()) {
+        *val.decor_mut() = existing_val.decor().clone();
+        *existing_val = val;
+    } else {
+        tbl.insert(key, Item::Value(val));
+    }
+}
+
+fn set_str_array(tbl: &mut Table, key: &str, items: &[String]) {
+    if let Some(existing_arr) = tbl
+        .get_mut(key)
+        .and_then(|i| i.as_value_mut())
+        .and_then(|v| v.as_array_mut())
+    {
+        // Preserve multi-line formatting if existing array used newlines
+        let multiline = existing_arr
+            .iter()
+            .any(|v| v.decor().prefix().and_then(|s| s.as_str()).is_some_and(|p| p.contains('\n')));
+        let trailing_decor = existing_arr.decor().clone();
+        let trailing = existing_arr.trailing().clone();
+        existing_arr.clear();
+        for s in items {
+            let mut v = Value::from(s.as_str());
+            if multiline {
+                v.decor_mut().set_prefix("\n    ");
+            }
+            existing_arr.push_formatted(v);
+        }
+        if multiline && !items.is_empty() {
+            existing_arr.set_trailing("\n");
+        } else {
+            existing_arr.set_trailing(trailing);
+        }
+        *existing_arr.decor_mut() = trailing_decor;
+        return;
+    }
+
+    let mut arr = Array::new();
+    for s in items {
+        arr.push(s.as_str());
+    }
+    tbl.insert(key, Item::Value(Value::Array(arr)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_save_preserving_comments_and_custom_rules() {
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let mut initial_text = Config::default_commented_toml().to_string();
+        initial_text.push_str("\n# User custom footer comment\n");
+        fs::write(&cfg_path, &initial_text).unwrap();
+
+        let mut cfg = Config::load_file_only(&cfg_path).unwrap();
+        cfg.capture.mode = CaptureMode::Pty;
+        cfg.llm.base_url = "https://api.deepseek.com/v1".into();
+        cfg.llm.title_model = "deepseek-chat".into();
+        cfg.redaction.redact_ips = true;
+        cfg.redaction.custom_rules.push(CustomRedactionRule {
+            name: "CORP_ID".into(),
+            pattern: r"EMP-\d{6}".into(),
+            placeholder: Some("EMP_ID".into()),
+        });
+
+        cfg.save_preserving_comments(&cfg_path).unwrap();
+
+        let saved_raw = fs::read_to_string(&cfg_path).unwrap();
+        // Verify original block comments, inline comments, and user custom comments survived!
+        assert!(saved_raw.contains("# 终端内容采集模式:"));
+        assert!(saved_raw.contains("# 中英文感知显示宽度上限"));
+        assert!(saved_raw.contains("# User custom footer comment"));
+
+        let reloaded = Config::load_file_only(&cfg_path).unwrap();
+        assert_eq!(reloaded, cfg);
+    }
+}

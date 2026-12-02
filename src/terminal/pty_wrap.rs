@@ -1,0 +1,283 @@
+use crate::config::{AppPaths, Config};
+use crate::terminal::pty_screen_file;
+use anyhow::{Context, Result};
+use std::ffi::CString;
+use std::fs;
+use std::io::{Read, Write};
+use std::os::fd::FromRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static SIGWINCH_RECEIVED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_sigwinch(_sig: libc::c_int) {
+    SIGWINCH_RECEIVED.store(true, Ordering::Relaxed);
+}
+
+struct RawModeGuard {
+    fd: libc::c_int,
+    orig: Option<libc::termios>,
+}
+
+impl RawModeGuard {
+    fn enter(fd: libc::c_int) -> Self {
+        unsafe {
+            if libc::isatty(fd) != 1 {
+                return Self { fd, orig: None };
+            }
+            let mut orig: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(fd, &mut orig) != 0 {
+                return Self { fd, orig: None };
+            }
+            let mut raw = orig;
+            libc::cfmakeraw(&mut raw);
+            let _ = libc::tcsetattr(fd, libc::TCSANOW, &raw);
+            Self {
+                fd,
+                orig: Some(orig),
+            }
+        }
+    }
+}
+
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        if let Some(orig) = &self.orig {
+            unsafe {
+                let _ = libc::tcsetattr(self.fd, libc::TCSADRAIN, orig);
+            }
+        }
+    }
+}
+
+fn query_winsize(fd: libc::c_int) -> libc::winsize {
+    unsafe {
+        let mut ws: libc::winsize = std::mem::zeroed();
+        if libc::isatty(fd) == 1 && libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) == 0 && ws.ws_col > 0
+        {
+            ws
+        } else {
+            libc::winsize {
+                ws_row: 40,
+                ws_col: 120,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            }
+        }
+    }
+}
+
+/// Run an interactive shell inside a transparent VT100 PTY proxy so stdout/stderr
+/// can be captured cleanly in bare terminals without breaking colors, TUI apps, or ZLE.
+pub fn run_pty_wrapper(paths: &AppPaths, cfg: &Config, shell_override: Option<&str>) -> Result<i32> {
+    paths.ensure_dirs()?;
+    let pty_dir = paths.runtime_dir.join("pty");
+    fs::create_dir_all(&pty_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&pty_dir, fs::Permissions::from_mode(0o700));
+    }
+
+    let session_id = std::env::var("TERMBRIEF_SESSION_ID").unwrap_or_else(|_| {
+        format!(
+            "tbrief-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_millis()
+        )
+    });
+
+    // Preserve outer TTY path so OSC title updates reach the real outer terminal!
+    let outer_tty = crate::terminal::current_tty_path();
+
+    let shell = shell_override
+        .map(String::from)
+        .or_else(|| std::env::var("SHELL").ok())
+        .unwrap_or_else(|| "/bin/zsh".to_string());
+
+    let ws = query_winsize(libc::STDIN_FILENO);
+    let mut master_fd: libc::c_int = -1;
+    let mut slave_fd: libc::c_int = -1;
+
+    let rc = unsafe {
+        libc::openpty(
+            &mut master_fd,
+            &mut slave_fd,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &ws,
+        )
+    };
+    if rc != 0 {
+        anyhow::bail!("openpty() failed: {}", std::io::Error::last_os_error());
+    }
+
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        unsafe {
+            libc::close(master_fd);
+            libc::close(slave_fd);
+        }
+        anyhow::bail!("fork() failed: {}", std::io::Error::last_os_error());
+    }
+
+    if pid == 0 {
+        // Child process: attach slave PTY as controlling terminal and exec interactive shell
+        unsafe {
+            libc::close(master_fd);
+            libc::setsid();
+            libc::ioctl(slave_fd, libc::TIOCSCTTY as _, 0);
+            libc::dup2(slave_fd, libc::STDIN_FILENO);
+            libc::dup2(slave_fd, libc::STDOUT_FILENO);
+            libc::dup2(slave_fd, libc::STDERR_FILENO);
+            if slave_fd > 2 {
+                libc::close(slave_fd);
+            }
+        }
+
+        std::env::set_var("TERMBRIEF_WRAPPED", "1");
+        std::env::set_var("TERMBRIEF_SESSION_ID", &session_id);
+        if let Some(tty) = outer_tty {
+            std::env::set_var("TERMBRIEF_OUTER_TTY", tty);
+        }
+
+        let c_shell = CString::new(shell.as_str()).context("Invalid shell path")?;
+        let c_arg0 = CString::new(shell.as_str())?;
+        let args = [c_arg0.as_ptr(), std::ptr::null()];
+        unsafe {
+            libc::execvp(c_shell.as_ptr(), args.as_ptr());
+            libc::_exit(127);
+        }
+    }
+
+    // Parent process
+    unsafe {
+        libc::close(slave_fd);
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_sigwinch as *const () as usize;
+        sa.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGWINCH, &sa, std::ptr::null_mut());
+    }
+
+    let _raw_guard = RawModeGuard::enter(libc::STDIN_FILENO);
+    let mut parser = vt100::Parser::new(
+        ws.ws_row.max(24),
+        ws.ws_col.max(80),
+        cfg.capture.pty_scrollback_lines,
+    );
+    let snap_path = pty_screen_file(paths, &session_id);
+
+    // Bridge stdin <-> master_fd using poll(2) for ultra-low overhead
+    let mut master_file = unsafe { fs::File::from_raw_fd(master_fd) };
+    let mut stdin_buf = [0u8; 4096];
+    let mut pty_buf = [0u8; 8192];
+    let mut stdout = std::io::stdout();
+    let mut dirty_screen = false;
+
+    loop {
+        if SIGWINCH_RECEIVED.swap(false, Ordering::Relaxed) {
+            let new_ws = query_winsize(libc::STDIN_FILENO);
+            unsafe {
+                let _ = libc::ioctl(master_fd, libc::TIOCSWINSZ, &new_ws);
+                let _ = libc::kill(pid, libc::SIGWINCH);
+            }
+            parser.set_size(new_ws.ws_row.max(24), new_ws.ws_col.max(80));
+        }
+
+        let mut fds = [
+            libc::pollfd {
+                fd: libc::STDIN_FILENO,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: master_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+
+        let timeout_ms = if dirty_screen { 15 } else { 250 };
+        let poll_rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout_ms) };
+        if poll_rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+
+        if poll_rc == 0 && dirty_screen {
+            flush_vt100_snapshot(&parser, &snap_path);
+            dirty_screen = false;
+            continue;
+        }
+
+        // Outer stdin -> child PTY master
+        if (fds[0].revents & libc::POLLIN) != 0 {
+            let n = unsafe {
+                libc::read(
+                    libc::STDIN_FILENO,
+                    stdin_buf.as_mut_ptr() as *mut libc::c_void,
+                    stdin_buf.len(),
+                )
+            };
+            if n > 0 {
+                let _ = master_file.write_all(&stdin_buf[..n as usize]);
+            }
+        }
+
+        // Child PTY master -> outer stdout + VT100 parser
+        if (fds[1].revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
+            match master_file.read(&mut pty_buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let chunk = &pty_buf[..n];
+                    let _ = stdout.write_all(chunk);
+                    let _ = stdout.flush();
+                    parser.process(chunk);
+                    if !parser.screen().alternate_screen() {
+                        // Immediately flush if newline or prompt escape seen, else mark dirty
+                        if chunk.contains(&b'\n') || chunk.contains(&b'\x07') {
+                            flush_vt100_snapshot(&parser, &snap_path);
+                            dirty_screen = false;
+                        } else {
+                            dirty_screen = true;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    let _ = fs::remove_file(&snap_path);
+
+    let mut status: libc::c_int = 0;
+    unsafe {
+        libc::waitpid(pid, &mut status, 0);
+    }
+    let exit_code = if libc::WIFEXITED(status) {
+        libc::WEXITSTATUS(status)
+    } else {
+        1
+    };
+    Ok(exit_code)
+}
+
+fn flush_vt100_snapshot(parser: &vt100::Parser, snap_path: &std::path::Path) {
+    let screen = parser.screen();
+    if screen.alternate_screen() {
+        return;
+    }
+    let contents = screen.contents();
+    let tmp = snap_path.with_extension("tmp");
+    if fs::write(&tmp, contents.as_bytes()).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        }
+        let _ = fs::rename(&tmp, snap_path);
+    }
+}
