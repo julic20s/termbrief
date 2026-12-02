@@ -27,6 +27,8 @@ struct RawModeGuard {
 
 impl RawModeGuard {
     fn enter(fd: libc::c_int) -> Self {
+        // SAFETY: `termios` is plain-old-data safe to zero-initialize; `isatty`, `tcgetattr`,
+        // `cfmakeraw`, and `tcsetattr` operate solely on `fd` and stack-local structs.
         unsafe {
             if libc::isatty(fd) != 1 {
                 return Self { fd, orig: None };
@@ -49,6 +51,7 @@ impl RawModeGuard {
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
         if let Some(orig) = &self.orig {
+            // SAFETY: `self.fd` and `orig` were captured from a valid TTY in `RawModeGuard::enter`.
             unsafe {
                 let _ = libc::tcsetattr(self.fd, libc::TCSADRAIN, orig);
             }
@@ -57,6 +60,8 @@ impl Drop for RawModeGuard {
 }
 
 fn query_winsize(fd: libc::c_int) -> libc::winsize {
+    // SAFETY: `winsize` is plain-old-data safe to zero-initialize, and `TIOCGWINSZ` writes
+    // terminal dimensions into `&mut ws` when `fd` refers to a TTY.
     unsafe {
         let mut ws: libc::winsize = std::mem::zeroed();
         if libc::isatty(fd) == 1 && libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) == 0 && ws.ws_col > 0
@@ -105,10 +110,27 @@ pub fn run_pty_wrapper(
         .or_else(|| std::env::var("SHELL").ok())
         .unwrap_or_else(|| "/bin/zsh".to_string());
 
+    // Pre-allocate all CStrings prior to `fork()` so the child process performs no Rust heap
+    // allocations and cannot return `Err` onto the parent call stack.
+    let c_shell = CString::new(shell.as_str()).context("Invalid shell path")?;
+    let c_wrapped_key = CString::new("TERMBRIEF_WRAPPED")?;
+    let c_wrapped_val = CString::new("1")?;
+    let c_sid_key = CString::new("TERMBRIEF_SESSION_ID")?;
+    let c_sid_val = CString::new(session_id.as_str()).context("Invalid session ID")?;
+    let c_tty_pair = match outer_tty {
+        Some(tty) => Some((
+            CString::new("TERMBRIEF_OUTER_TTY")?,
+            CString::new(tty).context("Invalid outer TTY path")?,
+        )),
+        None => None,
+    };
+
     let ws = query_winsize(libc::STDIN_FILENO);
     let mut master_fd: libc::c_int = -1;
     let mut slave_fd: libc::c_int = -1;
 
+    // SAFETY: `master_fd`, `slave_fd`, and `ws` are valid stack pointers; `openpty(3)` permits
+    // null `name` and `termp` arguments.
     let rc = unsafe {
         libc::openpty(
             &mut master_fd,
@@ -122,8 +144,11 @@ pub fn run_pty_wrapper(
         anyhow::bail!("openpty() failed: {}", std::io::Error::last_os_error());
     }
 
+    // SAFETY: `run_pty_wrapper` executes on the synchronous CLI fast path before any multi-threaded
+    // Tokio runtime starts, so `fork(2)` runs in a single-threaded process.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
+        // SAFETY: `openpty` succeeded above, so `master_fd` and `slave_fd` are open descriptors.
         unsafe {
             libc::close(master_fd);
             libc::close(slave_fd);
@@ -132,7 +157,10 @@ pub fn run_pty_wrapper(
     }
 
     if pid == 0 {
-        // Child process: attach slave PTY as controlling terminal and exec interactive shell
+        // Child process: attach slave PTY as controlling terminal and exec interactive shell.
+        let args = [c_shell.as_ptr(), std::ptr::null()];
+        // SAFETY: Executing in single-threaded child right after `fork()`. All descriptors and
+        // pre-built NUL-terminated `CString` pointers remain valid until `execvp` or `_exit`.
         unsafe {
             libc::close(master_fd);
             libc::setsid();
@@ -143,18 +171,11 @@ pub fn run_pty_wrapper(
             if slave_fd > 2 {
                 libc::close(slave_fd);
             }
-        }
-
-        std::env::set_var("TERMBRIEF_WRAPPED", "1");
-        std::env::set_var("TERMBRIEF_SESSION_ID", &session_id);
-        if let Some(tty) = outer_tty {
-            std::env::set_var("TERMBRIEF_OUTER_TTY", tty);
-        }
-
-        let c_shell = CString::new(shell.as_str()).context("Invalid shell path")?;
-        let c_arg0 = CString::new(shell.as_str())?;
-        let args = [c_arg0.as_ptr(), std::ptr::null()];
-        unsafe {
+            libc::setenv(c_wrapped_key.as_ptr(), c_wrapped_val.as_ptr(), 1);
+            libc::setenv(c_sid_key.as_ptr(), c_sid_val.as_ptr(), 1);
+            if let Some((ref k, ref v)) = c_tty_pair {
+                libc::setenv(k.as_ptr(), v.as_ptr(), 1);
+            }
             libc::execvp(c_shell.as_ptr(), args.as_ptr());
             libc::_exit(127);
         }
@@ -163,6 +184,8 @@ pub fn run_pty_wrapper(
     // Parent process
     SIGWINCH_RECEIVED.store(false, Ordering::Relaxed);
     TERM_SIGNAL_RECEIVED.store(0, Ordering::Relaxed);
+    // SAFETY: `slave_fd` is closed in the parent; `sigaction` structs are zero-initialized with
+    // `sigemptyset` masks, and both signal handlers only perform async-signal-safe atomic stores.
     unsafe {
         libc::close(slave_fd);
         let mut sa_winch: libc::sigaction = std::mem::zeroed();
@@ -188,7 +211,8 @@ pub fn run_pty_wrapper(
     );
     let snap_path = pty_screen_file(paths, &session_id);
 
-    // Bridge stdin <-> master_fd using poll(2) for ultra-low overhead
+    // Bridge stdin <-> master_fd using poll(2) for ultra-low overhead.
+    // SAFETY: `master_fd` is a valid open PTY master descriptor uniquely owned by `master_file`.
     let mut master_file = unsafe { fs::File::from_raw_fd(master_fd) };
     let mut stdin_buf = [0u8; 4096];
     let mut pty_buf = [0u8; 8192];
@@ -199,6 +223,7 @@ pub fn run_pty_wrapper(
     loop {
         if TERM_SIGNAL_RECEIVED.swap(0, Ordering::Relaxed) != 0 {
             outer_disconnected = true;
+            // SAFETY: `pid > 0` is our child process / session leader created via `setsid()`.
             unsafe {
                 let _ = libc::kill(-pid, libc::SIGHUP);
                 let _ = libc::kill(pid, libc::SIGHUP);
@@ -208,6 +233,7 @@ pub fn run_pty_wrapper(
 
         if SIGWINCH_RECEIVED.swap(false, Ordering::Relaxed) {
             let new_ws = query_winsize(libc::STDIN_FILENO);
+            // SAFETY: `master_fd` remains open via `master_file`, `new_ws` is valid, and `pid > 0`.
             unsafe {
                 let _ = libc::ioctl(master_fd, libc::TIOCSWINSZ, &new_ws);
                 let _ = libc::kill(pid, libc::SIGWINCH);
@@ -229,6 +255,7 @@ pub fn run_pty_wrapper(
         ];
 
         let timeout_ms = if dirty_screen { 15 } else { 250 };
+        // SAFETY: `fds` is a valid 2-element stack array of `pollfd` structs.
         let poll_rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout_ms) };
         if poll_rc < 0 {
             let err = std::io::Error::last_os_error();
@@ -246,10 +273,11 @@ pub fn run_pty_wrapper(
 
         // Outer stdin -> child PTY master
         if (fds[0].revents & libc::POLLIN) != 0 {
+            // SAFETY: `stdin_buf` is a valid mutable stack byte buffer of length `stdin_buf.len()`.
             let n = unsafe {
                 libc::read(
                     libc::STDIN_FILENO,
-                    stdin_buf.as_mut_ptr() as *mut libc::c_void,
+                    stdin_buf.as_mut_ptr().cast::<libc::c_void>(),
                     stdin_buf.len(),
                 )
             };
@@ -257,6 +285,7 @@ pub fn run_pty_wrapper(
                 let _ = master_file.write_all(&stdin_buf[..n as usize]);
             } else if n == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EIO) {
                 outer_disconnected = true;
+                // SAFETY: `pid > 0` is our child process / session group.
                 unsafe {
                     let _ = libc::kill(-pid, libc::SIGHUP);
                     let _ = libc::kill(pid, libc::SIGHUP);
@@ -265,6 +294,7 @@ pub fn run_pty_wrapper(
             }
         } else if (fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
             outer_disconnected = true;
+            // SAFETY: `pid > 0` is our child process / session group.
             unsafe {
                 let _ = libc::kill(-pid, libc::SIGHUP);
                 let _ = libc::kill(pid, libc::SIGHUP);
@@ -304,12 +334,14 @@ pub fn run_pty_wrapper(
     let reaped = if outer_disconnected {
         let mut child_done = false;
         for i in 0..40 {
+            // SAFETY: `pid > 0` is our direct child and `&mut status` is a valid stack pointer.
             let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
             if rc != 0 {
                 child_done = rc == pid;
                 break;
             }
             if i == 25 {
+                // SAFETY: `pid > 0` has not yet been reaped, so PID cannot have been recycled.
                 unsafe {
                     let _ = libc::kill(-pid, libc::SIGTERM);
                     let _ = libc::kill(pid, libc::SIGTERM);
@@ -319,6 +351,7 @@ pub fn run_pty_wrapper(
         }
         child_done
     } else {
+        // SAFETY: `pid > 0` is our direct child and `&mut status` is a valid stack pointer.
         unsafe { libc::waitpid(pid, &mut status, 0) == pid }
     };
 

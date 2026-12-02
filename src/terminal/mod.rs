@@ -114,15 +114,18 @@ pub fn current_tty_path() -> Option<String> {
             return Some(outer);
         }
     }
-    for fd in [0, 1, 2] {
-        unsafe {
-            if libc::isatty(fd) == 1 {
-                let ptr = libc::ttyname(fd);
-                if !ptr.is_null() {
-                    if let Ok(s) = CStr::from_ptr(ptr).to_str() {
-                        return Some(s.to_string());
-                    }
-                }
+    for fd in [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+        let mut buf = [0 as libc::c_char; 256];
+        // SAFETY: `fd` is a standard stream descriptor; `ttyname_r` is thread-safe and writes
+        // a NUL-terminated TTY path into caller-owned `buf` when returning 0.
+        let ok = unsafe {
+            libc::isatty(fd) == 1 && libc::ttyname_r(fd, buf.as_mut_ptr(), buf.len()) == 0
+        };
+        if ok {
+            // SAFETY: `ttyname_r` returned 0 above, so `buf` contains a valid NUL-terminated C string.
+            let cstr = unsafe { CStr::from_ptr(buf.as_ptr()) };
+            if let Ok(s) = cstr.to_str() {
+                return Some(s.to_string());
             }
         }
     }
