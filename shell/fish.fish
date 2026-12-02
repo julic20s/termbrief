@@ -17,19 +17,19 @@ if not set -q TERMBRIEF_SESSION_ID
 end
 
 function tbr
-    $__TBRIEF_BIN sum $argv
+    "$__TBRIEF_BIN" sum $argv
 end
 
 function _tbrief_fish_preexec --on-event fish_preexec
-    $__TBRIEF_BIN hook preexec --session "$TERMBRIEF_SESSION_ID" --shell "fish" --pid "$fish_pid" --cwd "$PWD" --cmd "$argv[1]" >/dev/null 2>&1
+    "$__TBRIEF_BIN" hook preexec --session "$TERMBRIEF_SESSION_ID" --shell "fish" --pid "$fish_pid" --cwd "$PWD" --cmd "$argv[1]" >/dev/null 2>&1
 end
 
 function _tbrief_fish_postexec --on-event fish_postexec
     set -l code $status
     set -l dur $CMD_DURATION
-    $__TBRIEF_BIN hook precmd --session "$TERMBRIEF_SESSION_ID" --exit-code "$code" --duration-ms "$dur" --cwd "$PWD" >/dev/null 2>&1
+    "$__TBRIEF_BIN" hook precmd --session "$TERMBRIEF_SESSION_ID" --exit-code "$code" --duration-ms "$dur" --cwd "$PWD" >/dev/null 2>&1
 end
 
 function _tbrief_fish_exit --on-event fish_exit
-    $__TBRIEF_BIN hook exit --session "$TERMBRIEF_SESSION_ID" >/dev/null 2>&1
+    "$__TBRIEF_BIN" hook exit --session "$TERMBRIEF_SESSION_ID" >/dev/null 2>&1
 end
