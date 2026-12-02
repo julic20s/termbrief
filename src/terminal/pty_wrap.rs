@@ -1,16 +1,23 @@
 use crate::config::{AppPaths, Config};
+use crate::ipc::notify_session_exit_fast;
 use crate::terminal::pty_screen_file;
 use anyhow::{Context, Result};
 use std::ffi::CString;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::fd::FromRawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::time::Duration;
 
 static SIGWINCH_RECEIVED: AtomicBool = AtomicBool::new(false);
+static TERM_SIGNAL_RECEIVED: AtomicI32 = AtomicI32::new(0);
 
 extern "C" fn handle_sigwinch(_sig: libc::c_int) {
     SIGWINCH_RECEIVED.store(true, Ordering::Relaxed);
+}
+
+extern "C" fn handle_term_signal(sig: libc::c_int) {
+    TERM_SIGNAL_RECEIVED.store(sig, Ordering::Relaxed);
 }
 
 struct RawModeGuard {
@@ -150,13 +157,23 @@ pub fn run_pty_wrapper(paths: &AppPaths, cfg: &Config, shell_override: Option<&s
     }
 
     // Parent process
+    SIGWINCH_RECEIVED.store(false, Ordering::Relaxed);
+    TERM_SIGNAL_RECEIVED.store(0, Ordering::Relaxed);
     unsafe {
         libc::close(slave_fd);
-        let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = handle_sigwinch as *const () as usize;
-        sa.sa_flags = libc::SA_RESTART;
-        libc::sigemptyset(&mut sa.sa_mask);
-        libc::sigaction(libc::SIGWINCH, &sa, std::ptr::null_mut());
+        let mut sa_winch: libc::sigaction = std::mem::zeroed();
+        sa_winch.sa_sigaction = handle_sigwinch as *const () as usize;
+        sa_winch.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut sa_winch.sa_mask);
+        libc::sigaction(libc::SIGWINCH, &sa_winch, std::ptr::null_mut());
+
+        // Interrupt poll(2) cleanly on SIGHUP/SIGTERM so RawModeGuard, .screen cleanup, and SessionExit always run
+        let mut sa_term: libc::sigaction = std::mem::zeroed();
+        sa_term.sa_sigaction = handle_term_signal as *const () as usize;
+        sa_term.sa_flags = 0;
+        libc::sigemptyset(&mut sa_term.sa_mask);
+        libc::sigaction(libc::SIGHUP, &sa_term, std::ptr::null_mut());
+        libc::sigaction(libc::SIGTERM, &sa_term, std::ptr::null_mut());
     }
 
     let _raw_guard = RawModeGuard::enter(libc::STDIN_FILENO);
@@ -173,8 +190,18 @@ pub fn run_pty_wrapper(paths: &AppPaths, cfg: &Config, shell_override: Option<&s
     let mut pty_buf = [0u8; 8192];
     let mut stdout = std::io::stdout();
     let mut dirty_screen = false;
+    let mut outer_disconnected = false;
 
     loop {
+        if TERM_SIGNAL_RECEIVED.swap(0, Ordering::Relaxed) != 0 {
+            outer_disconnected = true;
+            unsafe {
+                let _ = libc::kill(-pid, libc::SIGHUP);
+                let _ = libc::kill(pid, libc::SIGHUP);
+            }
+            break;
+        }
+
         if SIGWINCH_RECEIVED.swap(false, Ordering::Relaxed) {
             let new_ws = query_winsize(libc::STDIN_FILENO);
             unsafe {
@@ -224,7 +251,23 @@ pub fn run_pty_wrapper(paths: &AppPaths, cfg: &Config, shell_override: Option<&s
             };
             if n > 0 {
                 let _ = master_file.write_all(&stdin_buf[..n as usize]);
+            } else if n == 0
+                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EIO)
+            {
+                outer_disconnected = true;
+                unsafe {
+                    let _ = libc::kill(-pid, libc::SIGHUP);
+                    let _ = libc::kill(pid, libc::SIGHUP);
+                }
+                break;
             }
+        } else if (fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+            outer_disconnected = true;
+            unsafe {
+                let _ = libc::kill(-pid, libc::SIGHUP);
+                let _ = libc::kill(pid, libc::SIGHUP);
+            }
+            break;
         }
 
         // Child PTY master -> outer stdout + VT100 parser
@@ -251,13 +294,36 @@ pub fn run_pty_wrapper(paths: &AppPaths, cfg: &Config, shell_override: Option<&s
         }
     }
 
+    // Close PTY master first so slave PTY receives kernel EOF/HUP before reaping child
+    drop(master_file);
     let _ = fs::remove_file(&snap_path);
 
     let mut status: libc::c_int = 0;
-    unsafe {
-        libc::waitpid(pid, &mut status, 0);
-    }
-    let exit_code = if libc::WIFEXITED(status) {
+    let reaped = if outer_disconnected {
+        let mut child_done = false;
+        for i in 0..40 {
+            let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+            if rc != 0 {
+                child_done = rc == pid;
+                break;
+            }
+            if i == 25 {
+                unsafe {
+                    let _ = libc::kill(-pid, libc::SIGTERM);
+                    let _ = libc::kill(pid, libc::SIGTERM);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        child_done
+    } else {
+        unsafe { libc::waitpid(pid, &mut status, 0) == pid }
+    };
+
+    // Idempotent fallback in case inner shell exited via signal without firing shell exit hook
+    notify_session_exit_fast(paths, &session_id);
+
+    let exit_code = if reaped && libc::WIFEXITED(status) {
         libc::WEXITSTATUS(status)
     } else {
         1
