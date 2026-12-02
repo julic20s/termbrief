@@ -1,4 +1,3 @@
-use crate::auth::mask_api_key;
 use crate::llm::providers::{
     pad_display_width, resolve_provider_credential, CredentialSource, ModelSpec,
 };
@@ -45,19 +44,9 @@ pub fn draw(f: &mut Frame<'_>, state: &TuiState) {
             title,
             buf,
             cursor,
-            secret,
-            reveal_secret,
             error,
             ..
-        } => draw_text_modal(
-            f,
-            title,
-            buf,
-            *cursor,
-            *secret && !*reveal_secret,
-            *secret,
-            error.as_deref(),
-        ),
+        } => draw_text_modal(f, title, buf, *cursor, error.as_deref()),
         ModalState::ConnectProvider {
             search,
             cursor,
@@ -65,11 +54,20 @@ pub fn draw(f: &mut Frame<'_>, state: &TuiState) {
         } => draw_connect_provider_modal(f, state, search, *cursor, *selected),
         ModalState::EnterProviderKey {
             provider,
+            has_existing,
             buf,
             cursor,
             reveal,
             error,
-        } => draw_enter_provider_key_modal(f, provider, buf, *cursor, *reveal, error.as_deref()),
+        } => draw_enter_provider_key_modal(
+            f,
+            provider,
+            *has_existing,
+            buf,
+            *cursor,
+            *reveal,
+            error.as_deref(),
+        ),
         ModalState::AddCustomProvider {
             field,
             id,
@@ -214,7 +212,7 @@ fn draw_llm_tab(f: &mut Frame<'_>, state: &TuiState, area: Rect) {
         .filter_map(|p| {
             let (_, src) = resolve_provider_credential(p, &state.auth, false);
             let is_ready = if p.is_builtin && p.keyless_local {
-                state.auth.get_api_key(&p.id).is_some() || state.draft.providers.contains_key(&p.id)
+                state.auth.has_api_key(&p.id) || state.draft.providers.contains_key(&p.id)
             } else {
                 src.is_ready()
             };
@@ -880,31 +878,17 @@ fn bool_badge(v: bool) -> String {
     }
 }
 
-fn draw_text_modal(
-    f: &mut Frame<'_>,
-    title: &str,
-    buf: &str,
-    cursor: usize,
-    mask: bool,
-    is_secret_field: bool,
-    error: Option<&str>,
-) {
+fn draw_text_modal(f: &mut Frame<'_>, title: &str, buf: &str, cursor: usize, error: Option<&str>) {
     let area = centered_rect(68, 9, f.area());
     f.render_widget(Clear, area);
 
-    let shown: String = if mask {
-        "•".repeat(buf.chars().count())
-    } else {
-        buf.to_string()
-    };
-
-    let before: String = shown.chars().take(cursor).collect();
-    let cur_ch: String = shown
+    let before: String = buf.chars().take(cursor).collect();
+    let cur_ch: String = buf
         .chars()
         .nth(cursor)
         .map(|c| c.to_string())
         .unwrap_or_else(|| " ".to_string());
-    let after: String = shown.chars().skip(cursor + 1).collect();
+    let after: String = buf.chars().skip(cursor + 1).collect();
 
     let mut lines = vec![
         Line::from(""),
@@ -921,11 +905,6 @@ fn draw_text_modal(
         lines.push(Line::from(Span::styled(
             format!("  ✗ {}", err),
             Style::default().fg(Color::Red),
-        )));
-    } else if is_secret_field {
-        lines.push(Line::from(Span::styled(
-            "  [Enter] 确认  [Ctrl+R] 切换明文/掩码  [Esc] 取消",
-            Style::default().fg(Color::DarkGray),
         )));
     } else {
         lines.push(Line::from(Span::styled(
@@ -1071,14 +1050,7 @@ fn draw_connect_provider_modal(
         let active = row_idx == selected;
         let (_, src) = resolve_provider_credential(p, &state.auth, false);
         let status = match src {
-            CredentialSource::AuthFile => {
-                let m = state
-                    .auth
-                    .get_api_key(&p.id)
-                    .map(mask_api_key)
-                    .unwrap_or_default();
-                format!("✓ auth.json ({m})")
-            }
+            CredentialSource::AuthFile => "✓ auth.json (已配置)".to_owned(),
             CredentialSource::EnvVar(v) => format!("✓ 环境变量 (${v})"),
             CredentialSource::LocalKeyless => "⚡ 本地免密端点 (回车一键启用)".to_owned(),
             CredentialSource::Missing {
@@ -1126,49 +1098,82 @@ fn draw_connect_provider_modal(
 fn draw_enter_provider_key_modal(
     f: &mut Frame<'_>,
     provider: &crate::llm::providers::ProviderDescriptor,
+    has_existing: bool,
     buf: &str,
     cursor: usize,
     reveal: bool,
     error: Option<&str>,
 ) {
-    let area = centered_rect(70, 11, f.area());
+    let height = if has_existing { 12 } else { 11 };
+    let area = centered_rect(72, height, f.area());
     f.render_widget(Clear, area);
 
-    let shown = if reveal {
-        buf.to_owned()
-    } else {
-        "•".repeat(buf.chars().count())
-    };
-    let b: String = shown.chars().take(cursor).collect();
-    let c: String = shown
-        .chars()
-        .nth(cursor)
-        .map(|ch| ch.to_string())
-        .unwrap_or_else(|| " ".to_owned());
-    let a: String = shown.chars().skip(cursor + 1).collect();
+    let mut lines = vec![Line::from(Span::styled(
+        format!("  端点: {} ({})", provider.base_url, provider.api.label()),
+        Style::default().fg(Color::Gray),
+    ))];
 
-    let mut lines = vec![
-        Line::from(Span::styled(
-            format!("  端点: {} ({})", provider.base_url, provider.api.label()),
-            Style::default().fg(Color::Gray),
-        )),
-        Line::from(""),
-        Line::from(vec![
+    if has_existing {
+        lines.push(Line::from(Span::styled(
+            "  已存凭证: ✓ 已配置（已锁定不可查看；输入新密钥回车覆盖，Ctrl+D 清除）",
+            Style::default().fg(Color::Green),
+        )));
+    }
+
+    lines.push(Line::from(""));
+
+    if buf.is_empty() {
+        let placeholder = if has_existing {
+            " (输入新 API Key 以覆盖已保存密钥)"
+        } else {
+            " (粘贴或输入 API Key)"
+        };
+        lines.push(Line::from(vec![
+            Span::styled("  API Key: ", Style::default().fg(Color::Cyan)),
+            Span::styled(" ", Style::default().fg(Color::Black).bg(Color::Cyan)),
+            Span::styled(placeholder, Style::default().fg(Color::DarkGray)),
+        ]));
+    } else {
+        let shown = if reveal {
+            buf.to_owned()
+        } else {
+            "•".repeat(buf.chars().count())
+        };
+        let b: String = shown.chars().take(cursor).collect();
+        let c: String = shown
+            .chars()
+            .nth(cursor)
+            .map(|ch| ch.to_string())
+            .unwrap_or_else(|| " ".to_owned());
+        let a: String = shown.chars().skip(cursor + 1).collect();
+        lines.push(Line::from(vec![
             Span::styled("  API Key: ", Style::default().fg(Color::Cyan)),
             Span::styled(b, Style::default().fg(Color::White)),
             Span::styled(c, Style::default().fg(Color::Black).bg(Color::Cyan)),
             Span::styled(a, Style::default().fg(Color::White)),
-        ]),
-        Line::from(""),
-    ];
+        ]));
+    }
+
+    lines.push(Line::from(""));
+
     if let Some(err) = error {
         lines.push(Line::from(Span::styled(
             format!("  ✗ {err}"),
             Style::default().fg(Color::Red),
         )));
+    } else if !buf.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  [Enter] 立即写入 auth.json (0600)  [Ctrl+R] 核对当前输入  [Esc] 返回",
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else if has_existing {
+        lines.push(Line::from(Span::styled(
+            "  [输入新密钥后回车] 覆盖已存密钥  [Ctrl+D] 清除已存密钥  [Esc] 返回",
+            Style::default().fg(Color::DarkGray),
+        )));
     } else {
         lines.push(Line::from(Span::styled(
-            "  [Enter] 立即写入 auth.json (0600)  [Ctrl+R] 显隐明文  [Esc] 返回",
+            "  [输入密钥后回车] 写入 auth.json (0600)  [Esc] 返回",
             Style::default().fg(Color::DarkGray),
         )));
     }
@@ -1251,9 +1256,14 @@ fn draw_add_custom_provider_modal(
             format!("  ✗ {err}"),
             Style::default().fg(Color::Red),
         )));
+    } else if !key.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  [Tab/↑↓] 切换字段  [←/→] 切换协议  [Ctrl+R] 核对当前输入  [Enter] 确认添加  [Esc] 返回",
+            Style::default().fg(Color::DarkGray),
+        )));
     } else {
         lines.push(Line::from(Span::styled(
-            "  [Tab/↑↓] 切换字段  [←/→] 切换协议  [Ctrl+R] 显隐密钥  [Enter] 确认添加  [Esc] 返回",
+            "  [Tab/↑↓] 切换字段  [←/→] 切换协议  [Enter] 确认添加  [Esc] 返回",
             Style::default().fg(Color::DarkGray),
         )));
     }
@@ -1532,7 +1542,7 @@ fn llm_item_help(state: &TuiState) -> ItemHelp {
     match state.llm_idx {
         0 => ItemHelp {
             title: "连接服务商 / 管理密钥 (auth.json)",
-            body: "独立管理各服务商 API Key（以 0600 权限存储在 ~/.local/share/termbrief/auth.json），切换模型或服务商时凭证长期保留、绝不互相覆盖；也可在此新增自定义 OpenAI 兼容网关或 Anthropic 代理。".into(),
+            body: "独立管理各服务商 API Key（以 0600 权限存储在 ~/.local/share/termbrief/auth.json），确认保存后单向锁定不可回看（仅支持覆盖更新或清除），切换模型或服务商时凭证长期保留、绝不互相覆盖；也可在此新增自定义 OpenAI 兼容网关或 Anthropic 代理。".into(),
             hint: "操作: [Enter / c] 打开服务商连接与密钥管理弹窗 · [t] 连通测速",
         },
         1 => ItemHelp {

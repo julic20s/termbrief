@@ -1,4 +1,4 @@
-use crate::auth::{mask_api_key, AuthStore};
+use crate::auth::AuthStore;
 use crate::config::{AppPaths, Config};
 use crate::ipc::{send_request, IpcRequest};
 use crate::llm::providers::{
@@ -642,6 +642,7 @@ enum AuthWizardStage {
     SelectProvider,
     EnterKey {
         provider: ProviderDescriptor,
+        has_existing: bool,
         key_buf: String,
         cursor: usize,
         reveal: bool,
@@ -680,12 +681,12 @@ pub async fn run_auth_wizard(paths: &AppPaths, preselected_provider: Option<&str
 
     if let Some(pre_id) = preselected_provider {
         if let Some(desc) = resolve_provider(pre_id, &cfg.providers) {
-            let existing = auth.get_api_key(&desc.id).unwrap_or("").to_owned();
-            let cur = existing.chars().count();
+            let has_existing = auth.has_api_key(&desc.id);
             stage = AuthWizardStage::EnterKey {
                 provider: desc,
-                key_buf: existing,
-                cursor: cur,
+                has_existing,
+                key_buf: String::new(),
+                cursor: 0,
                 reveal: false,
                 error: None,
             };
@@ -809,13 +810,12 @@ pub async fn run_auth_wizard(paths: &AppPaths, preselected_provider: Option<&str
                                         ));
                                         break;
                                     }
-                                    let existing =
-                                        auth.get_api_key(&prov.id).unwrap_or("").to_owned();
-                                    let cur = existing.chars().count();
+                                    let has_existing = auth.has_api_key(&prov.id);
                                     stage = AuthWizardStage::EnterKey {
                                         provider: prov,
-                                        key_buf: existing,
-                                        cursor: cur,
+                                        has_existing,
+                                        key_buf: String::new(),
+                                        cursor: 0,
                                         reveal: false,
                                         error: None,
                                     };
@@ -858,6 +858,7 @@ pub async fn run_auth_wizard(paths: &AppPaths, preselected_provider: Option<&str
                     }
                     AuthWizardStage::EnterKey {
                         provider,
+                        has_existing,
                         key_buf,
                         cursor,
                         reveal,
@@ -866,26 +867,58 @@ pub async fn run_auth_wizard(paths: &AppPaths, preselected_provider: Option<&str
                         if key.modifiers.contains(KeyModifiers::CONTROL)
                             && key.code == KeyCode::Char('r')
                         {
-                            *reveal = !*reveal;
+                            if !key_buf.is_empty() {
+                                *reveal = !*reveal;
+                            } else {
+                                *reveal = false;
+                            }
+                            continue;
+                        }
+                        if key.modifiers.contains(KeyModifiers::CONTROL)
+                            && key.code == KeyCode::Char('d')
+                            && *has_existing
+                        {
+                            let pid = provider.id.clone();
+                            let pname = provider.name.clone();
+                            key_buf.clear();
+                            if auth.remove(&pid) {
+                                auth.save(&paths.auth_file)?;
+                                notify_daemon_reload(paths).await;
+                            }
+                            if preselected_provider.is_some() {
+                                completion_note =
+                                    Some(format!("✓ 已从 auth.json 移除 {pname} 的密钥。"));
+                                break;
+                            }
+                            banner = Some((format!("✓ 已从 auth.json 移除 {pname} 的密钥"), false));
+                            stage = AuthWizardStage::SelectProvider;
                             continue;
                         }
                         match key.code {
                             KeyCode::Esc => {
+                                key_buf.clear();
                                 if preselected_provider.is_some() {
                                     break;
                                 }
                                 stage = AuthWizardStage::SelectProvider;
                             }
                             KeyCode::Enter => {
-                                let trimmed = key_buf.trim().to_owned();
+                                let mut trimmed = key_buf.trim().to_owned();
                                 if trimmed.is_empty() {
-                                    *error = Some("API Key 不能为空 (按 Esc 取消)".to_owned());
+                                    let msg = if *has_existing {
+                                        "请输入新 API Key 覆盖保存（按 Esc 取消，或按 Ctrl+D 清除已存密钥）"
+                                    } else {
+                                        "API Key 不能为空 (按 Esc 取消)"
+                                    };
+                                    *error = Some(msg.to_owned());
                                     continue;
                                 }
                                 let pid = provider.id.clone();
                                 let pname = provider.name.clone();
                                 let def_model = provider.default_model.clone();
                                 auth.set_api_key(&pid, &trimmed);
+                                trimmed.clear();
+                                key_buf.clear();
                                 auth.save(&paths.auth_file)?;
 
                                 // If current configured model is missing credentials, switch or auto-enable seamlessly!
@@ -917,8 +950,7 @@ pub async fn run_auth_wizard(paths: &AppPaths, preselected_provider: Option<&str
                                     &auth,
                                 )?;
                                 completion_note = Some(format!(
-                                    "✓ 已保存 {pname} 凭证 ({}) 至 {}{auto_switched_note}。\n  当前生效主模型: `{}` (运行 `tbrief model` 可搜索切换其他模型)",
-                                    mask_api_key(&trimmed),
+                                    "✓ 已保存 {pname} 凭证至 {}{auto_switched_note}。\n  当前生效主模型: `{}` (运行 `tbrief model` 可搜索切换其他模型)",
                                     paths.auth_file.display(),
                                     eff_sum.full_spec()
                                 ));
@@ -936,10 +968,16 @@ pub async fn run_auth_wizard(paths: &AppPaths, preselected_provider: Option<&str
                             KeyCode::Backspace => {
                                 *error = None;
                                 backspace_at(key_buf, cursor);
+                                if key_buf.is_empty() {
+                                    *reveal = false;
+                                }
                             }
                             KeyCode::Delete => {
                                 *error = None;
                                 delete_at(key_buf, *cursor);
+                                if key_buf.is_empty() {
+                                    *reveal = false;
+                                }
                             }
                             KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                                 *error = None;
@@ -961,11 +999,16 @@ pub async fn run_auth_wizard(paths: &AppPaths, preselected_provider: Option<&str
                         if key.modifiers.contains(KeyModifiers::CONTROL)
                             && key.code == KeyCode::Char('r')
                         {
-                            *reveal = !*reveal;
+                            if !key_buf.is_empty() {
+                                *reveal = !*reveal;
+                            } else {
+                                *reveal = false;
+                            }
                             continue;
                         }
                         match key.code {
                             KeyCode::Esc => {
+                                key_buf.clear();
                                 stage = AuthWizardStage::SelectProvider;
                             }
                             KeyCode::Tab | KeyCode::Down => {
@@ -1012,7 +1055,7 @@ pub async fn run_auth_wizard(paths: &AppPaths, preselected_provider: Option<&str
                                 };
                                 cfg.providers.insert(clean_id.clone(), custom_entry);
 
-                                let trimmed_key = key_buf.trim().to_owned();
+                                let mut trimmed_key = key_buf.trim().to_owned();
                                 if !trimmed_key.is_empty() {
                                     auth.set_api_key(&clean_id, &trimmed_key);
                                     auth.save(&paths.auth_file)?;
@@ -1042,6 +1085,8 @@ pub async fn run_auth_wizard(paths: &AppPaths, preselected_provider: Option<&str
                                         }
                                     }
                                 }
+                                trimmed_key.clear();
+                                key_buf.clear();
 
                                 cfg.save(&paths.config_file)?;
                                 notify_daemon_reload(paths).await;
@@ -1064,6 +1109,9 @@ pub async fn run_auth_wizard(paths: &AppPaths, preselected_provider: Option<&str
                                     }
                                     4 => {
                                         key_buf.pop();
+                                        if key_buf.is_empty() {
+                                            *reveal = false;
+                                        }
                                     }
                                     _ => {}
                                 }
@@ -1123,7 +1171,7 @@ fn draw_auth_wizard_ui(
         .filter(|p| {
             let (_, src) = resolve_provider_credential(p, auth, false);
             if p.is_builtin && p.keyless_local {
-                auth.get_api_key(&p.id).is_some()
+                auth.has_api_key(&p.id)
             } else {
                 src.is_ready()
             }
@@ -1171,13 +1219,7 @@ fn draw_auth_wizard_ui(
         let active = row_idx == selected_idx;
         let (_, src) = resolve_provider_credential(p, auth, false);
         let status_text = match &src {
-            CredentialSource::AuthFile => {
-                let masked = auth
-                    .get_api_key(&p.id)
-                    .map(mask_api_key)
-                    .unwrap_or_default();
-                format!("✓ auth.json ({masked})")
-            }
+            CredentialSource::AuthFile => "✓ auth.json (已配置)".to_owned(),
             CredentialSource::EnvVar(v) => format!("✓ 环境变量 (${v})"),
             CredentialSource::LocalKeyless => "⚡ 本地免密接口 (回车一键探测启用)".to_owned(),
             CredentialSource::Missing {
@@ -1283,52 +1325,86 @@ fn draw_auth_wizard_ui(
         AuthWizardStage::SelectProvider => {}
         AuthWizardStage::EnterKey {
             provider,
+            has_existing,
             key_buf,
             cursor,
             reveal,
             error,
         } => {
-            let area = modal_rect(70, 11, f.area());
+            let height = if *has_existing { 12 } else { 11 };
+            let area = modal_rect(72, height, f.area());
             f.render_widget(Clear, area);
-            let shown = if *reveal {
-                key_buf.clone()
-            } else {
-                "•".repeat(key_buf.chars().count())
-            };
-            let b: String = shown.chars().take(*cursor).collect();
-            let c: String = shown
-                .chars()
-                .nth(*cursor)
-                .map(|ch| ch.to_string())
-                .unwrap_or_else(|| " ".to_owned());
-            let a: String = shown.chars().skip(*cursor + 1).collect();
 
-            let mut lines = vec![
-                Line::from(Span::styled(
-                    format!(
-                        "  接口地址: {} ({})",
-                        provider.base_url,
-                        provider.api.label()
-                    ),
-                    Style::default().fg(Color::Gray),
-                )),
-                Line::from(""),
-                Line::from(vec![
+            let mut lines = vec![Line::from(Span::styled(
+                format!(
+                    "  接口地址: {} ({})",
+                    provider.base_url,
+                    provider.api.label()
+                ),
+                Style::default().fg(Color::Gray),
+            ))];
+
+            if *has_existing {
+                lines.push(Line::from(Span::styled(
+                    "  已存凭证: ✓ 已配置（已锁定不可查看；输入新密钥回车覆盖，Ctrl+D 清除）",
+                    Style::default().fg(Color::Green),
+                )));
+            }
+
+            lines.push(Line::from(""));
+
+            if key_buf.is_empty() {
+                let placeholder = if *has_existing {
+                    " (输入新 API Key 以覆盖已保存密钥)"
+                } else {
+                    " (粘贴或输入 API Key)"
+                };
+                lines.push(Line::from(vec![
+                    Span::styled("  API Key: ", Style::default().fg(Color::Cyan)),
+                    Span::styled(" ", Style::default().fg(Color::Black).bg(Color::Cyan)),
+                    Span::styled(placeholder, Style::default().fg(Color::DarkGray)),
+                ]));
+            } else {
+                let shown = if *reveal {
+                    key_buf.clone()
+                } else {
+                    "•".repeat(key_buf.chars().count())
+                };
+                let b: String = shown.chars().take(*cursor).collect();
+                let c: String = shown
+                    .chars()
+                    .nth(*cursor)
+                    .map(|ch| ch.to_string())
+                    .unwrap_or_else(|| " ".to_owned());
+                let a: String = shown.chars().skip(*cursor + 1).collect();
+                lines.push(Line::from(vec![
                     Span::styled("  API Key: ", Style::default().fg(Color::Cyan)),
                     Span::styled(b, Style::default().fg(Color::White)),
                     Span::styled(c, Style::default().fg(Color::Black).bg(Color::Cyan)),
                     Span::styled(a, Style::default().fg(Color::White)),
-                ]),
-                Line::from(""),
-            ];
+                ]));
+            }
+
+            lines.push(Line::from(""));
+
             if let Some(err) = error {
                 lines.push(Line::from(Span::styled(
                     format!("  ✗ {err}"),
                     Style::default().fg(Color::Red),
                 )));
+            } else if !key_buf.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "  [Enter] 保存至 auth.json (0600)  [Ctrl+R] 核对当前输入  [Esc] 返回",
+                    Style::default().fg(Color::DarkGray),
+                )));
+            } else if *has_existing {
+                lines.push(Line::from(Span::styled(
+                    "  [输入新密钥后回车] 覆盖已存密钥  [Ctrl+D] 清除已存密钥  [Esc] 返回",
+                    Style::default().fg(Color::DarkGray),
+                )));
             } else {
                 lines.push(Line::from(Span::styled(
-                    "  [Enter] 保存至 auth.json (0600)  [Ctrl+R] 显隐明文  [Esc] 返回",
+                    "  [输入密钥后回车] 保存至 auth.json (0600)  [Esc] 返回",
                     Style::default().fg(Color::DarkGray),
                 )));
             }
@@ -1402,9 +1478,14 @@ fn draw_auth_wizard_ui(
                     format!("  ✗ {err}"),
                     Style::default().fg(Color::Red),
                 )));
+            } else if !key.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "  [Tab/↑↓] 切换字段  [←/→] 切换协议  [Ctrl+R] 核对当前输入  [Enter] 保存并探测模型  [Esc] 取消",
+                    Style::default().fg(Color::DarkGray),
+                )));
             } else {
                 lines.push(Line::from(Span::styled(
-                    "  [Tab/↑↓] 切换字段  [←/→] 切换协议  [Ctrl+R] 显隐密钥  [Enter] 保存并探测模型  [Esc] 取消",
+                    "  [Tab/↑↓] 切换字段  [←/→] 切换协议  [Enter] 保存并探测模型  [Esc] 取消",
                     Style::default().fg(Color::DarkGray),
                 )));
             }

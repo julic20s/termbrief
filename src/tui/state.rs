@@ -118,8 +118,6 @@ pub enum ModalState {
         title: String,
         buf: String,
         cursor: usize,
-        secret: bool,
-        reveal_secret: bool,
         target: TextTarget,
         error: Option<String>,
     },
@@ -130,6 +128,7 @@ pub enum ModalState {
     },
     EnterProviderKey {
         provider: ProviderDescriptor,
+        has_existing: bool,
         buf: String,
         cursor: usize,
         reveal: bool,
@@ -305,20 +304,12 @@ impl TuiState {
         }
     }
 
-    pub fn open_text_modal(
-        &mut self,
-        title: &str,
-        initial: &str,
-        secret: bool,
-        target: TextTarget,
-    ) {
+    pub fn open_text_modal(&mut self, title: &str, initial: &str, target: TextTarget) {
         let cursor = initial.chars().count();
         self.modal = ModalState::EditText {
             title: title.to_string(),
             buf: initial.to_string(),
             cursor,
-            secret,
-            reveal_secret: false,
             target,
             error: None,
         };
@@ -485,7 +476,7 @@ fn build_static_model_choices(cfg: &Config, auth: &AuthStore) -> Vec<ModelChoice
     for p in providers {
         let (_, src) = crate::llm::providers::resolve_provider_credential(&p, auth, false);
         let is_conn = if p.is_builtin && p.keyless_local {
-            auth.get_api_key(&p.id).is_some() || cfg.providers.contains_key(&p.id)
+            auth.has_api_key(&p.id) || cfg.providers.contains_key(&p.id)
         } else {
             src.is_ready()
         };

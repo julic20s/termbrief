@@ -9,7 +9,7 @@ mod redactor;
 mod terminal;
 mod tui;
 
-use crate::auth::{mask_api_key, write_atomic_0600, AuthStore};
+use crate::auth::{write_atomic_0600, AuthStore};
 use crate::config::{AppPaths, CaptureMode, Config};
 use crate::ipc::{
     notify_session_exit_fast, send_hook_std, send_request, spawn_daemon_detached, IpcRequest,
@@ -177,7 +177,7 @@ enum Commands {
 
 #[derive(Subcommand, Debug)]
 enum AuthAction {
-    /// 绑定服务商 API Key（不带 --key 时打开交互式向导）
+    /// 绑定服务商 API Key（不带 --key 时打开交互式向导；已保存密钥单向锁定不可回看）
     Login {
         /// 服务商 ID（如 deepseek / openai / anthropic / dashscope / openrouter，或自定义 ID）
         provider: Option<String>,
@@ -563,6 +563,7 @@ async fn handle_auth_cmd(paths: &AppPaths, action: Option<AuthAction>) -> Result
             let Some(raw_prov) = provider else {
                 anyhow::bail!("使用 --key 或 --base-url 时需指定服务商 ID，例如 `tbrief auth login deepseek --key sk-...`");
             };
+
             let prov_id = raw_prov.trim().to_ascii_lowercase();
             let mut cfg = Config::load_file_only(&paths.config_file)?;
             let mut auth = AuthStore::load(&paths.auth_file)?;
@@ -595,18 +596,19 @@ async fn handle_auth_cmd(paths: &AppPaths, action: Option<AuthAction>) -> Result
                 );
             };
 
-            if let Some(k) = key {
+            if let Some(mut k) = key {
                 let trimmed = k.trim();
                 if trimmed.is_empty() {
+                    k.clear();
                     anyhow::bail!("API Key 不能为空");
                 }
                 auth.set_api_key(&desc.id, trimmed);
+                k.clear();
                 auth.save(&paths.auth_file)?;
                 println!(
-                    "✓ 已保存 {} ({}) 凭证 ({}) 至 {}",
+                    "✓ 已保存 {} ({}) 凭证至 {}",
                     desc.name,
                     desc.id,
-                    mask_api_key(trimmed),
                     paths.auth_file.display()
                 );
             }
@@ -644,13 +646,7 @@ async fn handle_auth_cmd(paths: &AppPaths, action: Option<AuthAction>) -> Result
             for p in providers {
                 let (_, src) = resolve_provider_credential(&p, &auth, false);
                 let status_str = match src {
-                    CredentialSource::AuthFile => {
-                        let m = auth
-                            .get_api_key(&p.id)
-                            .map(mask_api_key)
-                            .unwrap_or_default();
-                        format!("✓ auth.json ({m})")
-                    }
+                    CredentialSource::AuthFile => "✓ auth.json (已配置)".to_owned(),
                     CredentialSource::EnvVar(v) => format!("✓ 环境变量 (${v})"),
                     CredentialSource::LocalKeyless => format!("⚡ 本地免密 ({})", p.base_url),
                     CredentialSource::Missing {

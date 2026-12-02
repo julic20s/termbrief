@@ -220,22 +220,6 @@ impl AuthStore {
     }
 }
 
-/// Mask an API key for safe UI / CLI display (e.g. `sk-p••••abcd`).
-pub fn mask_api_key(key: &str) -> String {
-    let trimmed = key.trim();
-    let chars: Vec<char> = trimmed.chars().collect();
-    let len = chars.len();
-    if len == 0 {
-        return String::new();
-    }
-    if len <= 8 {
-        return format!("•••• ({len} chars)");
-    }
-    let prefix: String = chars[..4].iter().collect();
-    let suffix: String = chars[len - 4..].iter().collect();
-    format!("{prefix}••••{suffix}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

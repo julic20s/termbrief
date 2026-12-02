@@ -2,7 +2,7 @@ pub mod picker;
 pub mod state;
 pub mod ui;
 
-use crate::auth::{mask_api_key, AuthStore};
+use crate::auth::AuthStore;
 use crate::config::{AppPaths, Config};
 use crate::ipc::{send_request, IpcRequest, IpcResponse};
 use crate::llm::providers::{
@@ -330,19 +330,10 @@ async fn handle_modal_key(
             if let ModalState::EditText {
                 ref mut buf,
                 ref mut cursor,
-                secret,
-                ref mut reveal_secret,
                 ref mut error,
                 ..
             } = app.modal
             {
-                if key.modifiers.contains(KeyModifiers::CONTROL)
-                    && key.code == KeyCode::Char('r')
-                    && secret
-                {
-                    *reveal_secret = !*reveal_secret;
-                    return;
-                }
                 match key.code {
                     KeyCode::Esc => app.modal = ModalState::None,
                     KeyCode::Enter => {
@@ -448,12 +439,12 @@ async fn handle_modal_key(
                             ));
                             app.modal = ModalState::None;
                         } else {
-                            let existing = app.auth.get_api_key(&prov.id).unwrap_or("").to_owned();
-                            let cur = existing.chars().count();
+                            let has_existing = app.auth.has_api_key(&prov.id);
                             app.modal = ModalState::EnterProviderKey {
                                 provider: prov,
-                                buf: existing,
-                                cursor: cur,
+                                has_existing,
+                                buf: String::new(),
+                                cursor: 0,
                                 reveal: false,
                                 error: None,
                             };
@@ -519,15 +510,21 @@ async fn handle_modal_key(
         }
         ModalState::EnterProviderKey {
             provider,
+            has_existing,
             mut buf,
             mut cursor,
             mut reveal,
             ..
         } => {
             if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('r') {
-                reveal = !reveal;
+                if !buf.is_empty() {
+                    reveal = !reveal;
+                } else {
+                    reveal = false;
+                }
                 app.modal = ModalState::EnterProviderKey {
                     provider,
+                    has_existing,
                     buf,
                     cursor,
                     reveal,
@@ -535,8 +532,34 @@ async fn handle_modal_key(
                 };
                 return;
             }
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                && key.code == KeyCode::Char('d')
+                && has_existing
+            {
+                buf.clear();
+                if app.auth.remove(&provider.id) {
+                    if let Err(e) = app.auth.save(&app.auth_path) {
+                        app.status_banner = Some((format!("更新 auth.json 失败: {e}"), true));
+                    } else {
+                        app.refresh_static_choices();
+                        spawn_model_discovery(app, tx);
+                        notify_daemon_only(app, paths).await;
+                        app.status_banner = Some((
+                            format!("✓ 已从 auth.json 移除 {} 密钥", provider.name),
+                            false,
+                        ));
+                    }
+                }
+                app.modal = ModalState::ConnectProvider {
+                    search: String::new(),
+                    cursor: 0,
+                    selected: 0,
+                };
+                return;
+            }
             match key.code {
                 KeyCode::Esc => {
+                    buf.clear();
                     app.modal = ModalState::ConnectProvider {
                         search: String::new(),
                         cursor: 0,
@@ -544,21 +567,29 @@ async fn handle_modal_key(
                     };
                 }
                 KeyCode::Enter => {
-                    let trimmed = buf.trim().to_owned();
+                    let mut trimmed = buf.trim().to_owned();
                     if trimmed.is_empty() {
+                        let msg = if has_existing {
+                            "请输入新 API Key 覆盖保存（按 Esc 保留原密钥，或按 Ctrl+D 清除）"
+                        } else {
+                            "API Key 不能为空"
+                        };
                         app.modal = ModalState::EnterProviderKey {
                             provider,
+                            has_existing,
                             buf,
                             cursor,
-                            reveal,
-                            error: Some("API Key 不能为空".to_owned()),
+                            reveal: false,
+                            error: Some(msg.to_owned()),
                         };
                         return;
                     }
                     app.auth.set_api_key(&provider.id, &trimmed);
+                    trimmed.clear();
                     if let Err(e) = app.auth.save(&app.auth_path) {
                         app.modal = ModalState::EnterProviderKey {
                             provider,
+                            has_existing,
                             buf,
                             cursor,
                             reveal,
@@ -566,16 +597,13 @@ async fn handle_modal_key(
                         };
                         return;
                     }
+                    buf.clear();
                     app.probe = ProbeStatus::Idle;
                     app.refresh_static_choices();
                     spawn_model_discovery(app, tx);
                     notify_daemon_only(app, paths).await;
                     app.status_banner = Some((
-                        format!(
-                            "✓ 已保存 {} 密钥 ({}) 至 auth.json",
-                            provider.name,
-                            mask_api_key(&trimmed)
-                        ),
+                        format!("✓ 已保存 {} 密钥至 auth.json", provider.name),
                         false,
                     ));
                     app.modal = ModalState::None;
@@ -584,6 +612,7 @@ async fn handle_modal_key(
                     cursor = cursor.saturating_sub(1);
                     app.modal = ModalState::EnterProviderKey {
                         provider,
+                        has_existing,
                         buf,
                         cursor,
                         reveal,
@@ -597,6 +626,7 @@ async fn handle_modal_key(
                     }
                     app.modal = ModalState::EnterProviderKey {
                         provider,
+                        has_existing,
                         buf,
                         cursor,
                         reveal,
@@ -606,6 +636,7 @@ async fn handle_modal_key(
                 KeyCode::Home => {
                     app.modal = ModalState::EnterProviderKey {
                         provider,
+                        has_existing,
                         buf,
                         cursor: 0,
                         reveal,
@@ -616,6 +647,7 @@ async fn handle_modal_key(
                     let len = buf.chars().count();
                     app.modal = ModalState::EnterProviderKey {
                         provider,
+                        has_existing,
                         buf,
                         cursor: len,
                         reveal,
@@ -624,8 +656,12 @@ async fn handle_modal_key(
                 }
                 KeyCode::Backspace => {
                     backspace_at(&mut buf, &mut cursor);
+                    if buf.is_empty() {
+                        reveal = false;
+                    }
                     app.modal = ModalState::EnterProviderKey {
                         provider,
+                        has_existing,
                         buf,
                         cursor,
                         reveal,
@@ -634,8 +670,12 @@ async fn handle_modal_key(
                 }
                 KeyCode::Delete => {
                     delete_at(&mut buf, cursor);
+                    if buf.is_empty() {
+                        reveal = false;
+                    }
                     app.modal = ModalState::EnterProviderKey {
                         provider,
+                        has_existing,
                         buf,
                         cursor,
                         reveal,
@@ -646,6 +686,7 @@ async fn handle_modal_key(
                     insert_char_at(&mut buf, &mut cursor, c);
                     app.modal = ModalState::EnterProviderKey {
                         provider,
+                        has_existing,
                         buf,
                         cursor,
                         reveal,
@@ -666,7 +707,11 @@ async fn handle_modal_key(
             ..
         } => {
             if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('r') {
-                reveal = !reveal;
+                if !key_buf.is_empty() {
+                    reveal = !reveal;
+                } else {
+                    reveal = false;
+                }
                 app.modal = ModalState::AddCustomProvider {
                     field,
                     id,
@@ -681,6 +726,7 @@ async fn handle_modal_key(
             }
             match key.code {
                 KeyCode::Esc => {
+                    key_buf.clear();
                     app.modal = ModalState::ConnectProvider {
                         search: String::new(),
                         cursor: 0,
@@ -794,6 +840,7 @@ async fn handle_modal_key(
                             }
                         }
                     }
+                    key_buf.clear();
 
                     app.refresh_static_choices();
                     spawn_model_discovery(app, tx);
@@ -816,6 +863,9 @@ async fn handle_modal_key(
                         }
                         4 => {
                             key_buf.pop();
+                            if key_buf.is_empty() {
+                                reveal = false;
+                            }
                         }
                         _ => {}
                     }
@@ -1144,11 +1194,11 @@ fn handle_llm_tab_key(app: &mut TuiState, tx: &mpsc::UnboundedSender<AsyncUiEven
             }
             5 => {
                 let cur = format!("{:.2}", app.draft.llm.temperature);
-                app.open_text_modal("采样温度 (0.0 ~ 2.0)", &cur, false, TextTarget::Temperature);
+                app.open_text_modal("采样温度 (0.0 ~ 2.0)", &cur, TextTarget::Temperature);
             }
             6 => {
                 let cur = app.draft.llm.timeout_secs.to_string();
-                app.open_text_modal("请求超时秒数", &cur, false, TextTarget::TimeoutSecs);
+                app.open_text_modal("请求超时秒数", &cur, TextTarget::TimeoutSecs);
             }
             _ => {}
         },
@@ -1244,12 +1294,7 @@ fn handle_title_tab_key(app: &mut TuiState, key: KeyEvent) {
             2 => step_usize(&mut app.draft.title.max_width, 2, 10, 80, true),
             3 => {
                 let cur = app.draft.title.template.clone();
-                app.open_text_modal(
-                    "标题模板 (template)",
-                    &cur,
-                    false,
-                    TextTarget::TitleTemplate,
-                );
+                app.open_text_modal("标题模板 (template)", &cur, TextTarget::TitleTemplate);
             }
             4 => app.draft.title.tmux_target = app.draft.title.tmux_target.next(),
             5 => app.draft.title.tmux_multi_pane = app.draft.title.tmux_multi_pane.toggle(),
@@ -1317,7 +1362,6 @@ fn handle_redaction_tab_key(app: &mut TuiState, key: KeyEvent) {
                                 app.open_text_modal(
                                     "香农信息熵阈值 (2.0 ~ 6.5)",
                                     &cur,
-                                    false,
                                     TextTarget::EntropyThreshold,
                                 );
                             } else {
@@ -1359,7 +1403,6 @@ fn handle_redaction_tab_key(app: &mut TuiState, key: KeyEvent) {
                         app.open_text_modal(
                             kind.label(),
                             "",
-                            false,
                             TextTarget::ListSingleItem { kind, index: None },
                         );
                     }
@@ -1383,7 +1426,6 @@ fn handle_redaction_tab_key(app: &mut TuiState, key: KeyEvent) {
                             app.open_text_modal(
                                 "白名单正则",
                                 &cur,
-                                false,
                                 TextTarget::ListSingleItem {
                                     kind: RedactionListKind::AllowPatterns,
                                     index: Some(idx),
@@ -1395,7 +1437,6 @@ fn handle_redaction_tab_key(app: &mut TuiState, key: KeyEvent) {
                             app.open_text_modal(
                                 "零采集命令通配",
                                 &cur,
-                                false,
                                 TextTarget::ListSingleItem {
                                     kind: RedactionListKind::IgnoredCommands,
                                     index: Some(idx),
@@ -1407,7 +1448,6 @@ fn handle_redaction_tab_key(app: &mut TuiState, key: KeyEvent) {
                             app.open_text_modal(
                                 "零采集目录",
                                 &cur,
-                                false,
                                 TextTarget::ListSingleItem {
                                     kind: RedactionListKind::IgnoredDirs,
                                     index: Some(idx),
@@ -1444,7 +1484,7 @@ fn handle_sandbox_tab_key(app: &mut TuiState, key: KeyEvent) {
     match key.code {
         KeyCode::Enter | KeyCode::Char('i') => {
             let cur = app.sandbox_input.clone();
-            app.open_text_modal("脱敏沙盒测试文本", &cur, false, TextTarget::SandboxSample);
+            app.open_text_modal("脱敏沙盒测试文本", &cur, TextTarget::SandboxSample);
         }
         KeyCode::Char('r') => {
             app.sandbox_input = DEFAULT_SANDBOX_SAMPLE.to_string();
@@ -1466,5 +1506,148 @@ fn step_u64(val: &mut u64, step: u64, min: u64, max: u64, forward: bool) {
         *val = (*val + step).min(max);
     } else {
         *val = val.saturating_sub(step).max(min);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_write_only_provider_key_modal_never_exposes_saved_secret() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let dir = tempdir().unwrap();
+            let cfg_path = dir.path().join("config.toml");
+            let auth_path = dir.path().join("auth.json");
+            let paths = AppPaths {
+                config_file: cfg_path.clone(),
+                auth_file: auth_path.clone(),
+                data_dir: dir.path().to_path_buf(),
+                db_file: dir.path().join("memory.db"),
+                runtime_dir: dir.path().to_path_buf(),
+                socket_file: dir.path().join("tbriefd.sock"),
+                log_file: dir.path().join("daemon.log"),
+            };
+
+            let mut auth = AuthStore::default();
+            auth.set_api_key("deepseek", "sk-saved-old-secret-1111");
+            auth.save(&auth_path).unwrap();
+
+            let mut app = TuiState::with_auth(cfg_path, auth_path.clone(), Config::default(), auth);
+            let (tx, _rx) = mpsc::unbounded_channel();
+
+            // Open ConnectProvider and press Enter on row 0 ("deepseek")
+            app.modal = ModalState::ConnectProvider {
+                search: String::new(),
+                cursor: 0,
+                selected: 0,
+            };
+            handle_modal_key(
+                &mut app,
+                &paths,
+                &tx,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            )
+            .await;
+
+            // Saved key MUST NOT be loaded into `buf`!
+            match &app.modal {
+                ModalState::EnterProviderKey {
+                    provider,
+                    has_existing,
+                    buf,
+                    reveal,
+                    ..
+                } => {
+                    assert_eq!(provider.id, "deepseek");
+                    assert!(*has_existing);
+                    assert!(buf.is_empty());
+                    assert!(!*reveal);
+                }
+                other => panic!("expected EnterProviderKey, got {other:?}"),
+            }
+
+            // Pressing Ctrl+R on empty buffer must keep reveal == false and buf empty
+            handle_modal_key(
+                &mut app,
+                &paths,
+                &tx,
+                KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            )
+            .await;
+            if let ModalState::EnterProviderKey { buf, reveal, .. } = &app.modal {
+                assert!(buf.is_empty());
+                assert!(!*reveal);
+            }
+
+            // Type a new key: before confirming, Ctrl+R can inspect the newly typed characters
+            for ch in "sk-new-secret-2222".chars() {
+                handle_modal_key(
+                    &mut app,
+                    &paths,
+                    &tx,
+                    KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                )
+                .await;
+            }
+            handle_modal_key(
+                &mut app,
+                &paths,
+                &tx,
+                KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            )
+            .await;
+            if let ModalState::EnterProviderKey { reveal, .. } = &app.modal {
+                assert!(*reveal);
+            }
+
+            // Confirm with Enter -> writes to disk, closes modal, banner contains NO secret chars
+            handle_modal_key(
+                &mut app,
+                &paths,
+                &tx,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            )
+            .await;
+            assert!(matches!(app.modal, ModalState::None));
+            let (banner_msg, is_err) = app.status_banner.as_ref().unwrap();
+            assert!(!is_err);
+            assert!(!banner_msg.contains("sk-new"));
+            assert!(!banner_msg.contains("2222"));
+            assert_eq!(app.auth.get_api_key("deepseek"), Some("sk-new-secret-2222"));
+
+            // Re-open the same provider -> buffer is once again empty and locked!
+            app.modal = ModalState::ConnectProvider {
+                search: String::new(),
+                cursor: 0,
+                selected: 0,
+            };
+            handle_modal_key(
+                &mut app,
+                &paths,
+                &tx,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            )
+            .await;
+            if let ModalState::EnterProviderKey {
+                has_existing,
+                buf,
+                reveal,
+                ..
+            } = &app.modal
+            {
+                assert!(*has_existing);
+                assert!(buf.is_empty());
+                assert!(!*reveal);
+            } else {
+                panic!("expected EnterProviderKey on reopen");
+            }
+        });
     }
 }
