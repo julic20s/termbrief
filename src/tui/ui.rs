@@ -270,19 +270,9 @@ fn draw_llm_tab(f: &mut Frame<'_>, state: &TuiState, area: Rect) {
         )),
     };
 
-    let help_text = match state.llm_idx {
-        0 => "左右方向键 [←/→] 或 [Space] 一键切换常见 OpenAI 兼容服务商预设（自动填入推荐地址与轻量模型）。",
-        1 => "按 [Enter] 编辑 OpenAI 兼容基础路径（不含 /chat/completions 后缀）。",
-        2 => "推荐将密钥保存在 .zshrc 环境变量中，此处仅配置变量名。",
-        3 => "按 [Enter] 直接录入密钥（输入框内按 Ctrl+R 可切换明文/掩码显示）。",
-        4 => "用于每次命令后增量更新 L1 记忆与生成窗口标题，强烈建议选用低延迟轻量模型（如 gpt-4o-mini / deepseek-flash / qwen-turbo）。",
-        5 => "执行 `tbrief` / `tbr` 主动总结窗口时使用的模型；留空则自动复用标题模型。",
-        6 => "推荐开启：在高频标题与增量记忆更新中自动关闭推理模型的思考模式（如 deepseek-flash），大幅节省输出 Token 并避免 max_tokens 截断；不影响 `tbrief sum` 深度总结。",
-        7 => "切换自动标题与窗口总结的输出语言（zh-CN / en）。",
-        _ => "按 [←/→] 微调数值，或按 [Enter] 直接输入。",
-    };
+    let help = llm_item_help(state);
 
-    let right_lines = vec![
+    let mut right_lines = vec![
         Line::from(Span::styled(
             "密钥状态检查",
             Style::default().add_modifier(Modifier::BOLD),
@@ -299,8 +289,19 @@ fn draw_llm_tab(f: &mut Frame<'_>, state: &TuiState, area: Rect) {
             "当前项说明",
             Style::default().add_modifier(Modifier::BOLD),
         )),
-        Line::from(Span::styled(help_text, Style::default().fg(Color::Gray))),
+        format_help_title_line(help.title),
     ];
+    for para in help.body.lines() {
+        right_lines.push(Line::from(Span::styled(
+            para.to_string(),
+            Style::default().fg(Color::White),
+        )));
+    }
+    right_lines.push(Line::from(""));
+    right_lines.push(Line::from(Span::styled(
+        help.hint,
+        Style::default().fg(Color::DarkGray),
+    )));
 
     let right_block = Block::default().title(" 诊断与说明 ").borders(Borders::ALL);
     f.render_widget(
@@ -389,42 +390,8 @@ fn draw_capture_tab(f: &mut Frame<'_>, state: &TuiState, area: Rect) {
         cols[0],
     );
 
-    let mode_desc = match state.draft.capture.mode {
-        crate::config::CaptureMode::Auto => {
-            "【auto (推荐默认)】在 tmux / WezTerm / Kitty / Zellij 下自动调用原生接口无损抓屏；在普通裸终端下若未运行 `tbrief wrap` 则采集命令、目录、Git分支、退出码与耗时。"
-        }
-        crate::config::CaptureMode::Pty => {
-            "【pty (裸终端全量捕获)】在没有原生抓屏接口的普通终端（如常见 Oh-My-Zsh 终端）启动时，自动挂载内置透明 VT100 PTY 代理，完整捕获命令 stdout/stderr，并自动折叠进度条、忽略 vim/htop 备用屏幕。\n\n提示：保存后新开的终端 Tab 自动生效；当前窗口可执行 `tbrief wrap` 立即启用。"
-        }
-        crate::config::CaptureMode::Multiplexer => {
-            "【multiplexer】仅在支持的终端复用器下采集屏幕内容，普通终端仅记录命令元数据。"
-        }
-        crate::config::CaptureMode::Telemetry => {
-            "【telemetry (极简隐私模式)】在任何终端下均不读取屏幕输出，仅凭命令文本、目录、退出码和耗时推理窗口标题。"
-        }
-    };
-
-    let right_lines = vec![
-        Line::from(Span::styled(
-            "当前采集模式详解",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
-        Line::from(mode_desc),
-        Line::from(""),
-        Line::from(Span::styled(
-            "操作提示：使用 [←/→] 键快速增减数值或切换枚举，按 [Space] 切换布尔开关。",
-            Style::default().fg(Color::Gray),
-        )),
-    ];
-    f.render_widget(
-        Paragraph::new(right_lines)
-            .block(Block::default().title(" 模式说明 ").borders(Borders::ALL))
-            .wrap(Wrap { trim: true }),
-        cols[1],
-    );
+    let help = capture_item_help(state);
+    render_item_help_block(f, " 当前项说明 ", &help, cols[1]);
 }
 
 fn draw_title_tab(f: &mut Frame<'_>, state: &TuiState, area: Rect) {
@@ -462,6 +429,11 @@ fn draw_title_tab(f: &mut Frame<'_>, state: &TuiState, area: Rect) {
 
     render_kv_list(f, " 窗口标题样式 ", &rows, state.title_idx, true, cols[0]);
 
+    let right_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(7), Constraint::Min(7)])
+        .split(cols[1]);
+
     let sample_titles = [
         (SessionStatus::Active, "重构用户鉴权中间件"),
         (SessionStatus::Running, "编译 Release 二进制产物"),
@@ -469,16 +441,23 @@ fn draw_title_tab(f: &mut Frame<'_>, state: &TuiState, area: Rect) {
         (SessionStatus::Succeeded, "全量集成测试通过"),
     ];
 
-    let mut preview_lines = vec![
+    let preview_header = if state.draft.title.enabled {
         Line::from(Span::styled(
-            "实时终端 Tab 标题渲染预览",
+            "实时终端 Tab 标题渲染预览:",
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
-    ];
+        ))
+    } else {
+        Line::from(Span::styled(
+            "⚠ 自动修改标题已关闭 (以下为开启时的效果预览):",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ))
+    };
 
+    let mut preview_lines = vec![preview_header];
     for (st, raw) in sample_titles {
         let rendered = format_window_title(raw, st, &state.draft.title);
         preview_lines.push(Line::from(vec![
@@ -494,20 +473,17 @@ fn draw_title_tab(f: &mut Frame<'_>, state: &TuiState, area: Rect) {
                     .add_modifier(Modifier::BOLD),
             ),
         ]));
-        preview_lines.push(Line::from(""));
     }
-
-    preview_lines.push(Line::from(Span::styled(
-        "可用模板占位符: {icon} 状态图标, {title} 智能摘要标题, {status} 英文状态名",
-        Style::default().fg(Color::Gray),
-    )));
 
     f.render_widget(
         Paragraph::new(preview_lines)
             .block(Block::default().title(" 效果预览 ").borders(Borders::ALL))
             .wrap(Wrap { trim: true }),
-        cols[1],
+        right_chunks[0],
     );
+
+    let help = title_item_help(state);
+    render_item_help_block(f, " 当前项说明 ", &help, right_chunks[1]);
 }
 
 fn draw_redaction_tab(f: &mut Frame<'_>, state: &TuiState, area: Rect) {
@@ -561,7 +537,11 @@ fn draw_redaction_tab(f: &mut Frame<'_>, state: &TuiState, area: Rect) {
 
     let right_chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(6)])
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(5),
+            Constraint::Length(7),
+        ])
         .split(cols[1]);
 
     let cat_spans: Vec<Span<'_>> = RedactionListKind::ALL
@@ -635,6 +615,9 @@ fn draw_redaction_tab(f: &mut Frame<'_>, state: &TuiState, area: Rect) {
         .borders(Borders::ALL)
         .border_style(border_style);
     f.render_widget(List::new(items).block(list_block), right_chunks[1]);
+
+    let help = redaction_item_help(state);
+    render_item_help_block(f, " 当前项说明 ", &help, right_chunks[2]);
 }
 
 fn draw_sandbox_tab(f: &mut Frame<'_>, state: &TuiState, area: Rect) {
@@ -1012,4 +995,509 @@ fn centered_rect(percent_x: u16, height: u16, r: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(popup_vert[1])[1]
+}
+
+struct ItemHelp {
+    title: &'static str,
+    body: String,
+    hint: &'static str,
+}
+
+fn format_help_title_line(raw_title: &str) -> Line<'static> {
+    if let Some((name, rest)) = raw_title.split_once(" (") {
+        Line::from(vec![
+            Span::styled(
+                format!("▸ {name}"),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!(" ({rest}"), Style::default().fg(Color::Yellow)),
+        ])
+    } else {
+        Line::from(Span::styled(
+            format!("▸ {raw_title}"),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ))
+    }
+}
+
+fn render_item_help_block(f: &mut Frame<'_>, block_title: &str, help: &ItemHelp, area: Rect) {
+    let compact = area.height <= 8;
+    let mut lines = vec![format_help_title_line(help.title)];
+    if !compact {
+        lines.push(Line::from(""));
+    }
+    for para in help.body.lines() {
+        lines.push(Line::from(Span::styled(
+            para.to_string(),
+            Style::default().fg(Color::White),
+        )));
+    }
+    if !compact {
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from(Span::styled(
+        help.hint,
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(Block::default().title(block_title).borders(Borders::ALL))
+            .wrap(Wrap { trim: true }),
+        area,
+    );
+}
+
+fn llm_item_help(state: &TuiState) -> ItemHelp {
+    match state.llm_idx {
+        0 => ItemHelp {
+            title: "服务商快速预设",
+            body: format!(
+                "一键填入主流 OpenAI 兼容服务商的推荐接口地址、密钥环境变量名与轻量标题模型。当前预设：{}。",
+                state.current_preset().label()
+            ),
+            hint: "操作: [←/→/Space/Enter] 循环切换预设 · [t] 实时连通测速",
+        },
+        1 => ItemHelp {
+            title: "接口地址 (llm.base_url)",
+            body: "OpenAI 兼容 API 基础地址（无需填写 /chat/completions 后缀），例如 https://api.openai.com/v1 或本地 http://127.0.0.1:11434/v1。".into(),
+            hint: "操作: [Enter] 编辑接口地址",
+        },
+        2 => ItemHelp {
+            title: "密钥环境变量 (llm.api_key_env)",
+            body: "指定用于读取 API Key 的环境变量名称。推荐在 ~/.zshrc 或 ~/.bashrc 中 export 对应变量，避免明文密钥写入配置文件（未命中时也会兜底读取 $TERMBRIEF_API_KEY）。".into(),
+            hint: "操作: [Enter] 编辑环境变量名",
+        },
+        3 => ItemHelp {
+            title: "直填密钥 (llm.api_key)",
+            body: "直接在 config.toml 中保存 API Key（优先级高于环境变量，保存时自动强制设置 0600 仅当前用户可读写权限）。".into(),
+            hint: "操作: [Enter] 录入密钥 (输入框内按 Ctrl+R 切换明文/掩码)",
+        },
+        4 => ItemHelp {
+            title: "标题模型 (llm.title_model)",
+            body: "每次命令执行后用于 O(1) 增量更新 L1 工作记忆与生成窗口短标题的模型。强烈建议选用低延迟轻量模型（如 gpt-4o-mini / deepseek-flash / qwen-turbo）。".into(),
+            hint: "操作: [Enter] 编辑标题模型名称",
+        },
+        5 => ItemHelp {
+            title: "总结模型 (llm.summary_model)",
+            body: "手动执行 `tbrief` / `tbr` / `Alt+s` 生成完整窗口复盘或追问时使用的模型。留空则自动复用标题模型，也可单独指定更强的推理模型。".into(),
+            hint: "操作: [Enter] 编辑总结模型名称 (留空自动复用 title_model)",
+        },
+        6 => ItemHelp {
+            title: "标题接口关闭思考模式 (llm.disable_title_thinking)",
+            body: "推荐开启：针对混合推理模型（DeepSeek / Qwen3 / GLM / OpenRouter）在高频标题更新时自动注入关闭思考参数，大幅节省输出 Token 并避免 max_tokens 截断；不影响 `tbrief sum`。".into(),
+            hint: "操作: [Space/←/→/Enter] 切换开关",
+        },
+        7 => ItemHelp {
+            title: "输出语言 (llm.language)",
+            body: format!(
+                "控制自动窗口标题、L1/L2 增量记忆摘要以及 `tbrief sum` 复盘报告的输出语言（当前：{}）。",
+                state.draft.llm.language
+            ),
+            hint: "操作: [Space/←/→/Enter] 切换 zh-CN / en",
+        },
+        8 => ItemHelp {
+            title: "采样温度 (llm.temperature)",
+            body: "控制模型采样随机性（范围 0.0 ~ 2.0，默认 0.20）。保持较低温度有助于 JSON 增量状态机稳定解析，并让窗口标题风格保持克制一致。".into(),
+            hint: "操作: [←/→] 每次微调 0.1 · [Enter] 直接输入数值",
+        },
+        _ => ItemHelp {
+            title: "请求超时 (llm.timeout_secs)",
+            body: "单次大模型 HTTP 请求的最大超时秒数（范围 5 ~ 300 秒，默认 25 秒）。超时或断网时会自动降级为本地启发式标题，绝不阻塞命令行输入。".into(),
+            hint: "操作: [←/→] 每次调整 5 秒 · [Enter] 直接输入秒数",
+        },
+    }
+}
+
+fn capture_item_help(state: &TuiState) -> ItemHelp {
+    match state.capture_idx {
+        0 => {
+            let active_desc = match state.draft.capture.mode {
+                crate::config::CaptureMode::Auto => {
+                    "当前【auto (推荐默认)】：在 tmux / WezTerm / Kitty / Zellij 下自动调用原生接口无损抓屏；在普通裸终端下若未运行 `tbrief wrap` 则采集命令、目录、Git 分支、退出码与耗时。"
+                }
+                crate::config::CaptureMode::Pty => {
+                    "当前【pty (裸终端全量捕获)】：在无原生抓屏接口的普通终端启动时，自动挂载内置透明 VT100 PTY 代理完整捕获 stdout/stderr，并自动忽略 vim/htop 备用屏幕（保存后新开 Tab 生效，当前窗口可执行 `tbrief wrap`）。"
+                }
+                crate::config::CaptureMode::Multiplexer => {
+                    "当前【multiplexer】：仅在支持的终端复用器/模拟器下抓屏，普通裸终端仅记录命令元数据。"
+                }
+                crate::config::CaptureMode::Telemetry => {
+                    "当前【telemetry (极简隐私模式)】：在任何终端下均不采集屏幕输出，仅凭命令文本、工作目录、退出码与耗时推理标题。"
+                }
+            };
+            ItemHelp {
+                title: "终端采集模式 (capture.mode)",
+                body: format!(
+                    "{active_desc}\n可选模式：auto | pty | multiplexer | telemetry"
+                ),
+                hint: "操作: [←/→/Space/Enter] 切换采集模式",
+            }
+        }
+        1 => ItemHelp {
+            title: "单命令最大保留行数 (capture.max_lines_per_cmd)",
+            body: "单条命令输出写入本地 L0 记忆时的最大保留行数（默认 60 行，范围 20 ~ 300）。超出上限时会自动保留首部、中间 error/panic/failed 关键异常行与尾部摘要，平衡排障准确度与 Token 成本。".into(),
+            hint: "操作: [←/→] 每次增减 10 行",
+        },
+        2 => ItemHelp {
+            title: "慢命令后台轮询间隔 (capture.poll_running_interval_secs)",
+            body: "长耗时命令（如编译、测试、训练脚本）运行满该秒数后，后台首次抓取屏幕增量并刷新运行态标题（默认 15 秒；设为 0 关闭运行中轮询）。vim/ssh/htop/claude 等交互式 TUI 仅首次触发一次。".into(),
+            hint: "操作: [←/→] 每次增减 5 秒 (0 = 关闭后台轮询)",
+        },
+        3 => ItemHelp {
+            title: "慢命令轮询退避上限 (capture.poll_max_interval_secs)",
+            body: "持续运行的长耗时命令采用指数退避轮询（例如 15s -> 60s -> 300s），该项限制退避后的最大轮询间隔上限（默认 300 秒），防止长驻任务频繁消耗大模型请求。".into(),
+            hint: "操作: [←/→] 每次增减 30 秒",
+        },
+        4 => ItemHelp {
+            title: "画面无变化跳过轮询 (capture.skip_unchanged_poll)",
+            body: "开启后，后台定时轮询长耗时命令时若检测到当前屏幕增量输出与上一次轮询完全相同（如程序静默等待网络或锁），将直接跳过本次 LLM 调用。".into(),
+            hint: "操作: [Space/←/→/Enter] 切换开关",
+        },
+        5 => ItemHelp {
+            title: "连续命令防抖窗口 (trigger.debounce_secs)",
+            body: "连续快速敲击多条命令时的合并等待秒数（默认 4 秒，范围 1 ~ 30）。窗口期内若又有新命令触发会自动顺延计时，将一连串操作合并为一次增量记忆与标题更新。".into(),
+            hint: "操作: [←/→] 每次增减 1 秒",
+        },
+        6 => ItemHelp {
+            title: "报错非零退出立即触发 (trigger.immediate_on_error)",
+            body: "开启后，当命令返回非 0 退出码（执行失败）时跳过长防抖等待（500ms 内立即触发），第一时间将窗口标题切换为 🔴 排障状态并捕获报错上下文。".into(),
+            hint: "操作: [Space/←/→/Enter] 切换开关",
+        },
+        7 => ItemHelp {
+            title: "切换 Git 仓库立即触发 (trigger.immediate_on_repo_change)",
+            body: "开启后，当终端 cd 切换到另一个 Git 仓库根目录时，无需等待完整防抖窗口即可立即更新窗口标题与当前工作区记忆。".into(),
+            hint: "操作: [Space/←/→/Enter] 切换开关",
+        },
+        8 => ItemHelp {
+            title: "自动跳过纯浏览命令 (trigger.skip_trivial_commands)",
+            body: "开启后，成功执行的纯浏览/辅助内建命令（如 ls、ll、pwd、clear、history、jobs 等，可在 config.toml 自定义列表）在窗口已有标题时不会单独触发大模型请求。".into(),
+            hint: "操作: [Space/←/→/Enter] 切换开关",
+        },
+        9 => ItemHelp {
+            title: "L0 原始增量缓冲条数上限 (memory.max_l0_events)",
+            body: "单个终端会话在本地 SQLite 中滚动保留的近期原始命令与脱敏输出片段（L0 层）最大条数（默认 25 条，范围 10 ~ 100），超出后自动淘汰最早记录。".into(),
+            hint: "操作: [←/→] 每次增减 5 条",
+        },
+        10 => ItemHelp {
+            title: "L2 阶段里程碑保留上限 (memory.max_l2_episodes)",
+            body: "当会话发生任务或主题切换时，旧阶段成果会自动压缩归档至 L2 历史时间线。该项限制单会话最多保留的阶段里程碑条数（默认 50 条，范围 10 ~ 200），供 `tbrief sum` 回溯完整脉络。".into(),
+            hint: "操作: [←/→] 每次增减 10 条",
+        },
+        11 => ItemHelp {
+            title: "历史会话自动清理天数 (memory.retention_days)",
+            body: "守护进程启动时自动从本地 SQLite 清理超过 N 天无任何更新的历史会话记录（默认 14 天；设为 0 则永久保留不自动清理）。".into(),
+            hint: "操作: [←/→] 每次增减 1 天 (0 = 永久保留)",
+        },
+        12 => ItemHelp {
+            title: "守护进程空闲自动退出秒数 (daemon.idle_exit_secs)",
+            body: "当所有窗口均无运行中命令且无 IPC 交互超过该秒数时，后台 `tbriefd` 自动优雅退出释放内存（默认 7200 秒即 2 小时；设为 0 则常驻不退出，下次执行命令仍会自动拉起）。".into(),
+            hint: "操作: [←/→] 每次增减 600 秒 (0 = 常驻不退出)",
+        },
+        13 => {
+            let lvl = state.draft.daemon.log_level.to_ascii_lowercase();
+            let lvl_desc = match lvl.as_str() {
+                "error" => "当前【error】：仅记录严重运行错误。",
+                "warn" => "当前【warn】：仅记录异常回退与配置热更新告警。",
+                "debug" => "当前【debug】：输出防抖跳过、屏幕无变化轮询跳过与 IPC 细节，便于排查触发逻辑。",
+                "trace" => "当前【trace】：输出最详尽的底层框架与网络追踪日志（日志量较大）。",
+                _ => "当前【info (推荐默认)】：记录守护进程启停、会话生命周期、每次标题请求耗时与热重载状态。",
+            };
+            ItemHelp {
+                title: "守护进程日志级别 (daemon.log_level)",
+                body: format!(
+                    "{lvl_desc}\n保存后立即热同步生效，可执行 `tbrief logs -f` 实时追踪日志。"
+                ),
+                hint: "操作: [←/→/Space/Enter] 循环切换 error | warn | info | debug | trace",
+            }
+        }
+        _ => ItemHelp {
+            title: "单日志文件轮转上限 (daemon.max_log_size_mb)",
+            body: "后台运行日志 `~/.local/share/termbrief/daemon.log` 达到该体积上限（默认 10 MB，范围 1 ~ 200 MB）时自动轮转备份为 `daemon.log.1`，防止日志无限增长。".into(),
+            hint: "操作: [←/→] 每次增减 5 MB",
+        },
+    }
+}
+
+fn title_item_help(state: &TuiState) -> ItemHelp {
+    match state.title_idx {
+        0 => ItemHelp {
+            title: "启用自动修改窗口标题 (title.enabled)",
+            body: "自动标题总开关。开启后后台会通过终端 OSC 0/1/2 序列及 tmux/WezTerm/Kitty/Zellij 原生接口实时刷新窗口标题；关闭后不再改动标题，但增量记忆与 `tbrief sum` 仍正常工作。".into(),
+            hint: "操作: [Space/←/→/Enter] 切换开关",
+        },
+        1 => ItemHelp {
+            title: "显示状态图标 (title.show_status_icon)",
+            body: "开启时按模板展示会话状态 Emoji（⚡ 活跃、⏳ 运行中、🔴 报错排障、🟢 完成、💤 空闲）；关闭后忽略模板修饰，仅输出纯文本任务标题。".into(),
+            hint: "操作: [Space/←/→/Enter] 切换开关",
+        },
+        2 => ItemHelp {
+            title: "最大显示宽度 (title.max_width)",
+            body: "按终端等宽列数截断标题（CJK 中文字符计 2 列宽，英文/数字计 1 列宽，超出自动在末尾补 `…`），避免标题过长撑宽终端 Tab 栏。".into(),
+            hint: "操作: [←/→] 每次增减 2 列 (范围 10 ~ 80)",
+        },
+        3 => ItemHelp {
+            title: "标题格式模板 (title.template)",
+            body: "自定义开启状态图标时的标题拼装格式。可用占位符：`{icon}` 状态图标、`{title}` 智能摘要短标题、`{status}` 英文状态名（如 active / debugging）。".into(),
+            hint: "操作: [Enter] 编辑模板字符串",
+        },
+        4 => {
+            let target_desc = match state.draft.title.tmux_target {
+                crate::config::TmuxTarget::Both => {
+                    "当前【both (默认)】：同时更新 tmux 状态栏上的 Window 名称与当前 Pane 标题。"
+                }
+                crate::config::TmuxTarget::Window => {
+                    "当前【window】：仅重命名 tmux Window 名称，不修改单个 Pane 标题。"
+                }
+                crate::config::TmuxTarget::Pane => {
+                    "当前【pane】：仅更新 tmux Pane 标题（适合开启 `set -g pane-border-status top` 展示），保持原窗口名不变。"
+                }
+                crate::config::TmuxTarget::UserVar => {
+                    "当前【uservar】：仅写入 `@termbrief_title` Pane 变量，完全不覆盖原有窗口/分屏名，便于在自定义 tmux 状态栏模板中按需引用。"
+                }
+            };
+            ItemHelp {
+                title: "tmux 标题同步目标 (title.tmux_target)",
+                body: format!(
+                    "{target_desc}\n可选值：both | window | pane | uservar（非 tmux 终端不受此项影响）。"
+                ),
+                hint: "操作: [←/→/Space/Enter] 循环切换同步目标",
+            }
+        }
+        _ => {
+            let mp_desc = match state.draft.title.tmux_multi_pane {
+                crate::config::TmuxMultiPaneStrategy::Active => {
+                    "当前【active (默认)】：同一 tmux Window 含多个分屏时，由最新触发更新的活跃分屏直接决定窗口标题，零额外模型开销。"
+                }
+                crate::config::TmuxMultiPaneStrategy::Merge => {
+                    "当前【merge】：检测到同一 tmux Window 下存在多个活跃分屏时，自动调用轻量模型将各分屏任务合成为一个概括全局的窗口总标题。"
+                }
+            };
+            ItemHelp {
+                title: "tmux 多分屏聚合策略 (title.tmux_multi_pane)",
+                body: format!("{mp_desc}\n可选值：active | merge。"),
+                hint: "操作: [←/→/Space/Enter] 切换 active / merge",
+            }
+        }
+    }
+}
+
+fn redaction_item_help(state: &TuiState) -> ItemHelp {
+    if state.redaction_pane == RedactionPane::Lists {
+        return match state.redaction_list_kind {
+            RedactionListKind::CustomRules => ItemHelp {
+                title: "自定义脱敏规则 (redaction.custom_rules)",
+                body: "按自定义 Rust 正则表达式匹配私有敏感格式（如内部工号、专有域名），命中片段会替换为 `<标签_N>`，在内置规则之前最高优先级执行。".into(),
+                hint: "操作: [a] 新增 · [Enter/e] 编辑 · [d] 删除 · [[ / ]] 切换分类 · [h] 返回左栏",
+            },
+            RedactionListKind::AllowPatterns => ItemHelp {
+                title: "白名单正则 (redaction.allow_patterns)",
+                body: "匹配白名单正则的文本片段会被保护豁免，绝不会被后续的内置密钥规则或高信息熵检测误伤（例如固定前缀的公开构建号 `BUILD_[A-Za-z0-9]+`）。".into(),
+                hint: "操作: [a] 新增 · [Enter/e] 编辑 · [d] 删除 · [[ / ]] 切换分类 · [h] 返回左栏",
+            },
+            RedactionListKind::IgnoredCommands => ItemHelp {
+                title: "零采集命令通配 (redaction.ignored_commands)",
+                body: "大小写不敏感的 Glob 通配列表（如 `*cat *.env*`、`pass *`）。命中时仅记录执行过敏感命令，完全丢弃原始命令参数与终端屏幕输出。".into(),
+                hint: "操作: [a] 新增 · [Enter/e] 编辑 · [d] 删除 · [[ / ]] 切换分类 · [h] 返回左栏",
+            },
+            RedactionListKind::IgnoredDirs => ItemHelp {
+                title: "零采集目录列表 (redaction.ignored_dirs)",
+                body: "敏感工作目录列表（支持 `~/` 前缀，如 `~/.ssh`、`~/.gnupg`）。当终端处于这些目录及其子目录下时，所有命令均完全跳过采集。".into(),
+                hint: "操作: [a] 新增 · [Enter/e] 编辑 · [d] 删除 · [[ / ]] 切换分类 · [h] 返回左栏",
+            },
+        };
+    }
+
+    match state.redaction_switch_idx {
+        0 => ItemHelp {
+            title: "总开关 (redaction.enabled)",
+            body: "本地四级隐私脱敏引擎总开关。强烈建议保持开启：所有命令与屏幕输出在落盘 SQLite 及发往大模型前均先在本地内存脱敏，未脱敏原文永不出网。".into(),
+            hint: "操作: [Space/←/Enter] 切换开关 · [l/→] 切到右侧规则列表",
+        },
+        1 => ItemHelp {
+            title: "一致性占位符 (redaction.consistent_placeholders)",
+            body: "开启后同一会话内相同的敏感值会映射为稳定序号（如 `<IP_1>`、`<SECRET_1>`），隐藏真实值的同时保留排障因果拓扑；关闭则统一替换为无编号 `<IP>`。".into(),
+            hint: "操作: [Space/←/Enter] 切换开关 · [l/→] 切到右侧规则列表",
+        },
+        2 => ItemHelp {
+            title: "拦截已知云/AI API Keys & 私钥 (redaction.redact_api_keys)",
+            body: "内置特征库自动识别 OpenAI (`sk-...`)、Google、AWS (`AKIA...`)、GitHub (`ghp_...`)、GitLab、Slack、HuggingFace、npm/PyPI 令牌、JWT 及 PEM 私钥块。".into(),
+            hint: "操作: [Space/←/Enter] 切换开关 · [l/→] 切到右侧规则列表",
+        },
+        3 => ItemHelp {
+            title: "拦截命令行密码参数/Bearer/连接串 (redaction.redact_cli_secrets)",
+            body: "自动遮蔽 `--password`/`--token` 参数、`curl -u user:pass`、`Authorization: Bearer` 请求头、数据库连接串内嵌密码及 `SECRET=...` 赋值。".into(),
+            hint: "操作: [Space/←/Enter] 切换开关 · [l/→] 切到右侧规则列表",
+        },
+        4 => ItemHelp {
+            title: "内存匹配敏感环境变量值 (redaction.redact_env_values)",
+            body: "基于 Aho-Corasick 自动机纯内存匹配当前环境中符合 `*KEY*`/`*TOKEN*`/`*SECRET*`/`*PASS*` 等通配名且长度 ≥ 8 的敏感变量真实值，无前缀裸输出也能精准拦截。".into(),
+            hint: "操作: [Space/←/Enter] 切换开关 · [l/→] 切到右侧规则列表",
+        },
+        5 => ItemHelp {
+            title: "高信息熵随机密钥检测 (redaction.redact_high_entropy)",
+            body: "计算候选长串的香农信息熵以拦截未知格式的随机密钥（自动排除纯字母标识符、路径与 40 位十六进制 Git Commit SHA 以降低误报）。".into(),
+            hint: "操作: [Space/←/Enter] 切换开关 · [l/→] 切到右侧规则列表",
+        },
+        6 => ItemHelp {
+            title: "脱敏 IPv4 地址 (redaction.redact_ips)",
+            body: "将命令与日志中的 IPv4 地址替换为 `<IP_N>`（自动保留本机回环 `127.0.0.1` 与 `0.0.0.0`），可在第 5 页签沙盒中实时预览效果。".into(),
+            hint: "操作: [Space/←/Enter] 切换开关 · [l/→] 切到右侧规则列表",
+        },
+        7 => {
+            let dep_note = if state.draft.redaction.redact_ips {
+                "当前「脱敏 IPv4 地址」已开启，本子开关处于生效状态。"
+            } else {
+                "注意：当前「脱敏 IPv4 地址」处于关闭状态，需先开启上一项后本开关才会生效。"
+            };
+            ItemHelp {
+                title: "仅脱敏内网私有 IP (redaction.redact_private_ips_only)",
+                body: format!(
+                    "开启后仅遮蔽 10.0.0.0/8、172.16.0.0/12、192.168.0.0/16 私有内网地址，保留公网 IP 不脱敏。{dep_note}"
+                ),
+                hint: "操作: [Space/←/Enter] 切换开关 · [l/→] 切到右侧规则列表",
+            }
+        }
+        8 => ItemHelp {
+            title: "脱敏邮箱地址 (redaction.redact_emails)",
+            body: "将输出与命令中的电子邮箱地址（如 `dev@corp.example.com`）替换为 `<EMAIL_N>`，避免提交历史或告警日志中的邮箱外发。".into(),
+            hint: "操作: [Space/←/Enter] 切换开关 · [l/→] 切到右侧规则列表",
+        },
+        9 => ItemHelp {
+            title: "将用户家目录替换为 ~ (redaction.redact_home_dir)",
+            body: "自动把工作目录与命令输出中的当前系统用户家目录路径（如 `/home/alice`）归一化替换为 `~`，既保护本地系统用户名又节省 Token。".into(),
+            hint: "操作: [Space/←/Enter] 切换开关 · [l/→] 切到右侧规则列表",
+        },
+        10 => ItemHelp {
+            title: "前导空格命令跳过采集 (redaction.ignore_leading_space)",
+            body: "与 Zsh `HIST_IGNORE_SPACE` / Bash `ignorespace` 习惯一致：凡是以空格或 Tab 开头的临时敏感命令，将完全跳过事件采集与记忆记录。".into(),
+            hint: "操作: [Space/←/Enter] 切换开关 · [l/→] 切到右侧规则列表",
+        },
+        11 => ItemHelp {
+            title: "高熵检测最小串长 (redaction.entropy_min_len)",
+            body: "参与香农信息熵检测的最短候选 Token 长度（默认 20 字符，范围 12 ~ 64）。调小更严格，调大可避免短随机参数被误判为密钥。".into(),
+            hint: "操作: [←/→] 每次增减 2 字符 · [l] 切到右侧规则列表",
+        },
+        _ => ItemHelp {
+            title: "香农熵触发阈值 (redaction.entropy_threshold)",
+            body: "判定候选长串为随机密钥的信息熵阈值（默认 4.20，范围 2.0 ~ 6.5）。数值越低越敏感，数值越高仅拦截随机度极高的密钥串。".into(),
+            hint: "操作: [←/→] 每次微调 0.1 · [Enter] 直接输入 · [l] 切到右侧规则列表",
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use ratatui::{backend::TestBackend, Terminal};
+    use std::path::PathBuf;
+
+    fn render_right_half_to_string(state: &TuiState) -> String {
+        use unicode_width::UnicodeWidthStr;
+        let backend = TestBackend::new(140, 34);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, state)).unwrap();
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        // Extract right-hand pane columns so assertions strictly verify the right explanation panel
+        for y in 6..buf.area.height.saturating_sub(3) {
+            let mut x = 70;
+            while x < buf.area.width {
+                let sym = buf[(x, y)].symbol();
+                out.push_str(sym);
+                let w = UnicodeWidthStr::width(sym).max(1) as u16;
+                x += w;
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn assert_help_visible(right_screen: &str, help: &ItemHelp) {
+        let short_title = help.title.split(" (").next().unwrap();
+        assert!(
+            right_screen.contains(short_title),
+            "missing title '{}' in:\n{}",
+            short_title,
+            right_screen
+        );
+        if let Some((_, key_part)) = help.title.split_once(" (") {
+            assert!(
+                right_screen.contains(key_part),
+                "missing key '({}' in:\n{}",
+                key_part,
+                right_screen
+            );
+        }
+    }
+
+    #[test]
+    fn test_cursor_navigation_updates_right_help_across_all_option_tabs() {
+        let mut state = TuiState::new(PathBuf::from("/tmp/config.toml"), Config::default());
+
+        // Tab 1: LLM (10 items)
+        state.tab = ActiveTab::Llm;
+        let mut prev_screen = String::new();
+        for idx in 0..10 {
+            state.llm_idx = idx;
+            let help = llm_item_help(&state);
+            let right_screen = render_right_half_to_string(&state);
+            assert_help_visible(&right_screen, &help);
+            assert_ne!(right_screen, prev_screen);
+            prev_screen = right_screen;
+        }
+
+        // Tab 2: Capture & Trigger (15 items)
+        state.tab = ActiveTab::Capture;
+        prev_screen.clear();
+        for idx in 0..15 {
+            state.capture_idx = idx;
+            let help = capture_item_help(&state);
+            let right_screen = render_right_half_to_string(&state);
+            assert_help_visible(&right_screen, &help);
+            assert_ne!(right_screen, prev_screen);
+            prev_screen = right_screen;
+        }
+
+        // Tab 3: Window Title (6 items)
+        state.tab = ActiveTab::Title;
+        prev_screen.clear();
+        for idx in 0..6 {
+            state.title_idx = idx;
+            let help = title_item_help(&state);
+            let right_screen = render_right_half_to_string(&state);
+            assert_help_visible(&right_screen, &help);
+            assert_ne!(right_screen, prev_screen);
+            prev_screen = right_screen;
+        }
+
+        // Tab 4: Redaction switches (13 items) & rule lists (4 categories)
+        state.tab = ActiveTab::Redaction;
+        state.redaction_pane = RedactionPane::Switches;
+        prev_screen.clear();
+        for idx in 0..13 {
+            state.redaction_switch_idx = idx;
+            let help = redaction_item_help(&state);
+            let right_screen = render_right_half_to_string(&state);
+            assert_help_visible(&right_screen, &help);
+            assert_ne!(right_screen, prev_screen);
+            prev_screen = right_screen;
+        }
+
+        state.redaction_pane = RedactionPane::Lists;
+        prev_screen.clear();
+        for kind in RedactionListKind::ALL {
+            state.redaction_list_kind = kind;
+            let help = redaction_item_help(&state);
+            let right_screen = render_right_half_to_string(&state);
+            assert_help_visible(&right_screen, &help);
+            assert_ne!(right_screen, prev_screen);
+            prev_screen = right_screen;
+        }
+    }
 }
