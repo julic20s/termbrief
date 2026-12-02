@@ -115,8 +115,14 @@ impl DaemonRuntime {
 
         match attempt {
             Ok((new_cfg, new_redactor, new_llm)) => {
+                crate::logging::update_daemon_logging(&new_cfg.daemon);
                 let consistent = new_cfg.redaction.consistent_placeholders;
                 let mem_cfg = new_cfg.memory.clone();
+                let mode_str = new_cfg.capture.mode.as_str().to_string();
+                let model_str = new_cfg.llm.title_model.clone();
+                let url_str = new_cfg.llm.base_url.clone();
+                let lvl_str = new_cfg.daemon.log_level.clone();
+
                 *self.cfg.lock().await = new_cfg;
                 *self.redactor.lock().await = new_redactor;
                 *self.llm.lock().await = new_llm;
@@ -130,7 +136,10 @@ impl DaemonRuntime {
                 *self.last_config_raw.lock().await = current_raw;
                 *self.last_config_error.lock().await = None;
                 let gen = self.config_generation.fetch_add(1, Ordering::Relaxed) + 1;
-                info!("Hot-reloaded daemon configuration (generation={})", gen);
+                info!(
+                    "config_reloaded | gen=#{} mode={} model={} url={} log_level={}",
+                    gen, mode_str, model_str, url_str, lvl_str
+                );
                 Ok(())
             }
             Err(e) => {
@@ -166,11 +175,21 @@ pub async fn run_daemon_server(paths: AppPaths, cfg: Config) -> Result<()> {
         let _ = fs::set_permissions(&paths.socket_file, fs::Permissions::from_mode(0o600));
     }
 
+    let startup_mode = cfg.capture.mode.as_str().to_string();
+    let startup_model = cfg.llm.title_model.clone();
+    let startup_url = cfg.llm.base_url.clone();
+    let startup_lvl = cfg.daemon.log_level.clone();
     let state = DaemonRuntime::new(paths.clone(), cfg)?;
     info!(
-        "tbriefd started (pid={}) listening on {:?}",
+        "tbriefd started | pid={} version={} mode={} model={} url={} log_level={} socket={:?} log={:?}",
         std::process::id(),
-        paths.socket_file
+        env!("CARGO_PKG_VERSION"),
+        startup_mode,
+        startup_model,
+        startup_url,
+        startup_lvl,
+        paths.socket_file,
+        paths.log_file
     );
 
     // Watch parent directory of config.toml (handles vim/atomic rename saves seamlessly)
@@ -512,7 +531,15 @@ async fn dispatch_request(state: Arc<DaemonRuntime>, req: IpcRequest) -> IpcResp
             }
 
             IpcResponse::Snapshot {
-                snapshot: snap,
+                snapshot: {
+                    info!(
+                        "[{}] snapshot_queried | found={} live_screen_chars={}",
+                        session_id,
+                        snap.is_some(),
+                        live_screen.as_ref().map(|s| s.len()).unwrap_or(0)
+                    );
+                    snap
+                },
                 live_screen,
             }
         }
@@ -545,7 +572,10 @@ async fn handle_preexec(
 
     let policy = redactor.evaluate_command(&raw_cmd, &raw_cwd);
     if policy == CommandPolicy::SkipSessionEvent {
-        debug!("Skipped session event by policy in session {}", session_id);
+        info!(
+            "[{}] cmd_skipped | policy=SkipSessionEvent (leading space or ignored dir)",
+            session_id
+        );
         return Ok(());
     }
 
@@ -604,8 +634,20 @@ async fn handle_preexec(
     )?;
 
     if session_rec.paused {
+        debug!("[{}] cmd_start ignored (session paused)", session_id);
         return Ok(());
     }
+
+    info!(
+        "[{}] cmd_start | shell={} term={} tty={} policy={:?} cwd=\"{}\" cmd=\"{}\"",
+        session_id,
+        shell,
+        session_rec.term_program.as_deref().unwrap_or("-"),
+        session_rec.tty.as_deref().unwrap_or("-"),
+        policy,
+        safe_cwd,
+        preview_for_log(&safe_cmd, 80)
+    );
 
     let before_screen = if omit_output {
         None
@@ -666,6 +708,7 @@ async fn handle_precmd(
         return Ok(());
     };
     if session_rec.paused {
+        debug!("[{}] cmd_end ignored (session paused)", session_id);
         return Ok(());
     }
 
@@ -675,6 +718,7 @@ async fn handle_precmd(
     };
 
     let mut repo_changed = false;
+    let mut captured_chars = 0usize;
 
     let is_trivial = if let Some(active) = active_opt {
         let safe_output = if active.omit_output {
@@ -703,6 +747,7 @@ async fn handle_precmd(
         } else {
             String::new()
         };
+        captured_chars = safe_output.len();
 
         state
             .store
@@ -786,6 +831,10 @@ async fn handle_precmd(
     };
 
     if should_schedule {
+        info!(
+            "[{}] cmd_end | exit={} dur={}ms captured_chars={} repo_changed={} -> scheduled summary in {}ms",
+            session_id, exit_code, duration_ms, captured_chars, repo_changed, delay_ms
+        );
         let timer_state = Arc::clone(&state);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
@@ -799,8 +848,15 @@ async fn handle_precmd(
                 if let Err(e) = run_incremental_summary_job(timer_state, session_id, false).await {
                     warn!("Incremental summary job failed: {}", e);
                 }
+            } else {
+                debug!("[{}] debounce_superseded (newer command arrived)", session_id);
             }
         });
+    } else {
+        debug!(
+            "[{}] cmd_end | exit={} dur={}ms trivial={} -> skipped summary trigger",
+            session_id, exit_code, duration_ms, is_trivial
+        );
     }
 
     Ok(())
@@ -923,14 +979,40 @@ async fn execute_summary_inner(
     let llm = state.llm.lock().await.clone();
 
     let (transition, payload_record) = if llm.is_configured() {
+        info!(
+            "[{}] llm_title_req | model={} url={} l0_events={} force={}",
+            session_id,
+            cfg.llm.title_model,
+            cfg.llm.base_url,
+            l0_events.len(),
+            force
+        );
+        let req_start = Instant::now();
         match llm
             .update_incremental_memory(&session_rec.l1, &l0_events)
             .await
         {
-            Ok(pair) => pair,
+            Ok((res, payload)) => {
+                info!(
+                    "[{}] llm_title_ok | latency={}ms status={} shifted={} title=\"{}\" goal=\"{}\"",
+                    session_id,
+                    req_start.elapsed().as_millis(),
+                    res.status.as_str(),
+                    res.topic_shifted,
+                    res.window_title,
+                    preview_for_log(&res.current_goal, 60)
+                );
+                (res, payload)
+            }
             Err(e) => {
-                warn!("LLM title transition error, using local fallback: {}", e);
                 let fb = heuristic_fallback_l1(&session_rec.l1, &l0_events);
+                warn!(
+                    "[{}] llm_title_err | latency={}ms err={} -> fallback title=\"{}\"",
+                    session_id,
+                    req_start.elapsed().as_millis(),
+                    e,
+                    fb.window_title
+                );
                 let payload =
                     crate::llm::build_incremental_user_payload(&session_rec.l1, &l0_events);
                 (fb, payload)
@@ -938,6 +1020,10 @@ async fn execute_summary_inner(
         }
     } else {
         let fb = heuristic_fallback_l1(&session_rec.l1, &l0_events);
+        info!(
+            "[{}] llm_unconfigured | missing API key (${}) -> local fallback title=\"{}\"",
+            session_id, cfg.llm.api_key_env, fb.window_title
+        );
         let payload = crate::llm::build_incremental_user_payload(&session_rec.l1, &l0_events);
         (fb, payload)
     };
@@ -980,7 +1066,11 @@ async fn execute_summary_inner(
     )?;
 
     // Respect manual pinned title
-    if session_rec.pinned_title.is_some() {
+    if let Some(ref pin) = session_rec.pinned_title {
+        debug!(
+            "[{}] title_pinned | skipping auto-title, keeping \"{}\"",
+            session_id, pin
+        );
         return Ok(());
     }
 
@@ -1013,8 +1103,30 @@ async fn execute_summary_inner(
         &formatted,
     )
     .await?;
+    info!(
+        "[{}] title_applied | term={} tty={} pane={} formatted=\"{}\"",
+        session_id,
+        session_rec.term_program.as_deref().unwrap_or("-"),
+        session_rec.tty.as_deref().unwrap_or("-"),
+        session_rec.pane_id.as_deref().unwrap_or("-"),
+        formatted
+    );
 
     Ok(())
+}
+
+fn preview_for_log(s: &str, max_chars: usize) -> String {
+    let single_line: String = s
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    if single_line.chars().count() <= max_chars {
+        single_line
+    } else {
+        let mut out: String = single_line.chars().take(max_chars).collect();
+        out.push('…');
+        out
+    }
 }
 
 /// Zero-fork filesystem lookup for Git repository root and active branch (supports worktrees).

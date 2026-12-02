@@ -458,7 +458,7 @@ fn handle_llm_tab_key(
 }
 
 fn handle_capture_tab_key(app: &mut TuiState, key: KeyEvent) {
-    const COUNT: usize = 11;
+    const COUNT: usize = 13;
     match key.code {
         KeyCode::Down | KeyCode::Char('j') => app.capture_idx = (app.capture_idx + 1) % COUNT,
         KeyCode::Up | KeyCode::Char('k') => {
@@ -494,6 +494,18 @@ fn handle_capture_tab_key(app: &mut TuiState, key: KeyEvent) {
                 8 => step_usize(&mut app.draft.memory.max_l2_episodes, 10, 10, 200, fwd),
                 9 => step_u64(&mut app.draft.memory.retention_days, 1, 0, 365, fwd),
                 10 => step_u64(&mut app.draft.daemon.idle_exit_secs, 600, 0, 86400, fwd),
+                11 => {
+                    const LEVELS: [&str; 5] = ["error", "warn", "info", "debug", "trace"];
+                    let cur = app.draft.daemon.log_level.to_ascii_lowercase();
+                    let pos = LEVELS.iter().position(|&l| l == cur).unwrap_or(2);
+                    let next = if fwd {
+                        (pos + 1) % LEVELS.len()
+                    } else {
+                        (pos + LEVELS.len() - 1) % LEVELS.len()
+                    };
+                    app.draft.daemon.log_level = LEVELS[next].to_string();
+                }
+                12 => step_u64(&mut app.draft.daemon.max_log_size_mb, 5, 1, 200, fwd),
                 _ => {}
             }
         }

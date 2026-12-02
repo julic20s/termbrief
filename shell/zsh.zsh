@@ -52,12 +52,17 @@ function tbr() {
 
 function _tbrief_restore_cached_title() {
   [[ -z "${TMUX_PANE:-}" ]] || return 0
-  [[ -n "${__TBRIEF_TITLE_FILE:-}" && -r "$__TBRIEF_TITLE_FILE" ]] || return 0
-  local cached_title
-  cached_title="$(<"$__TBRIEF_TITLE_FILE")"
-  if [[ -n "$cached_title" ]]; then
-    printf '\033]0;%s\007\033]1;%s\007\033]2;%s\007' "$cached_title" "$cached_title" "$cached_title"
+  if [[ -n "${__TBRIEF_TITLE_FILE:-}" && -r "$__TBRIEF_TITLE_FILE" ]]; then
+    local cached_title
+    cached_title="$(<"$__TBRIEF_TITLE_FILE")"
+    if [[ -n "$cached_title" ]]; then
+      printf '\033]0;%s\007\033]1;%s\007\033]2;%s\007' "$cached_title" "$cached_title" "$cached_title"
+      return 0
+    fi
   fi
+  local fallback_dir="${PWD:t}"
+  [[ -z "$fallback_dir" ]] && fallback_dir="/"
+  printf '\033]0;%s\007\033]1;%s\007\033]2;%s\007' "$fallback_dir" "$fallback_dir" "$fallback_dir"
 }
 
 function _tbrief_preexec() {

@@ -385,6 +385,7 @@ pub struct DaemonConfig {
     /// Automatically exit the background daemon after N seconds of complete inactivity (0 = never).
     pub idle_exit_secs: u64,
     pub log_level: String,
+    pub max_log_size_mb: u64,
 }
 
 impl Default for DaemonConfig {
@@ -392,6 +393,7 @@ impl Default for DaemonConfig {
         Self {
             idle_exit_secs: 7200,
             log_level: "info".to_string(),
+            max_log_size_mb: 10,
         }
     }
 }
@@ -515,6 +517,13 @@ impl Config {
         }
         if self.title.max_width < 8 {
             anyhow::bail!("title.max_width 至少为 8");
+        }
+        let lvl = self.daemon.log_level.trim().to_ascii_lowercase();
+        if !matches!(lvl.as_str(), "error" | "warn" | "info" | "debug" | "trace") {
+            anyhow::bail!(
+                "daemon.log_level 无效 '{}': 支持 error | warn | info | debug | trace",
+                self.daemon.log_level
+            );
         }
         crate::redactor::RedactorEngine::new(self.redaction.clone())?;
         Ok(())
@@ -678,6 +687,7 @@ impl Config {
             let tbl = ensure_table(&mut doc, "daemon");
             set_val(tbl, "idle_exit_secs", self.daemon.idle_exit_secs as i64);
             set_val(tbl, "log_level", self.daemon.log_level.as_str());
+            set_val(tbl, "max_log_size_mb", self.daemon.max_log_size_mb as i64);
         }
 
         let serialized = doc.to_string();
@@ -747,6 +757,18 @@ impl Config {
             "redaction.ignore_leading_space" => {
                 self.redaction.ignore_leading_space = value.parse()?
             }
+            "daemon.idle_exit_secs" => self.daemon.idle_exit_secs = value.parse()?,
+            "daemon.log_level" => {
+                let lvl = value.trim().to_ascii_lowercase();
+                if !matches!(lvl.as_str(), "error" | "warn" | "info" | "debug" | "trace") {
+                    anyhow::bail!(
+                        "Invalid daemon.log_level '{}': expected error | warn | info | debug | trace",
+                        value
+                    );
+                }
+                self.daemon.log_level = lvl;
+            }
+            "daemon.max_log_size_mb" => self.daemon.max_log_size_mb = value.parse()?,
             _ => anyhow::bail!(
                 "Unsupported config key '{}'. Use `tbrief config` TUI or edit config.toml directly.",
                 key
@@ -860,7 +882,8 @@ allow_patterns = []
 
 [daemon]
 idle_exit_secs = 7200
-log_level = "info"
+log_level = "info"              # 日志级别: "error" | "warn" | "info" | "debug" | "trace"
+max_log_size_mb = 10            # 单个日志文件轮转上限 (MB)，位置: ~/.local/share/termbrief/daemon.log
 "#
     }
 }

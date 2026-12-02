@@ -39,6 +39,17 @@ tbrief config init
 > - Bash (4.4+)：`eval "$(tbrief init bash)"`
 > - Fish：`tbrief init fish | source`
 
+### VS Code / Cursor 内置终端显示标题设置
+
+VS Code 默认将终端标签页标题固定为进程名（`"${process}"`，即只显示 `zsh` 或 `tbrief`），**默认不展示终端 OSC 标题序列（`${sequence}`）**。请在本地客户端打开 `Preferences: Open User Settings (JSON)` 添加以下两行配置即可立即显示动态智能标题：
+
+```json
+{
+  "terminal.integrated.tabs.title": "${sequence}",
+  "terminal.integrated.tabs.description": "${cwdFolder}"
+}
+```
+
 ---
 
 ## 2. 交互式配置中心 TUI 与自动热更新 (`~/.config/termbrief/config.toml`)
@@ -149,5 +160,7 @@ tbrief inspect
 | `tbrief pin "线上数据库隧道"` | 手动锁定当前窗口标题，不被自动更新覆盖（`tbrief unpin` 解锁） |
 | `tbrief pause` / `tbrief resume` | 临时暂停 / 恢复当前窗口的采集与总结 |
 | `tbrief status` | 查看后台守护进程状态、当前采集模式与活跃会话列表 |
+| `tbrief logs [-f]` | 查看或实时追踪后台守护进程运行日志（`--level debug` 可切换调试日志，`--clear` 清空） |
+| `tbrief daemon --restart` | 重启后台 `tbriefd` 守护进程 |
 | `tbrief inspect` | 查看当前会话脱敏后的真实 LLM 输入内容 |
 | `tbrief redact "<文本>"` | 本地实时验证脱敏规则（也支持管道 `cat app.log \| tbrief redact`） |

@@ -335,6 +335,14 @@ fn draw_capture_tab(f: &mut Frame, state: &TuiState, area: Rect) {
             "守护进程空闲自动退出秒数",
             format!("{} 秒", state.draft.daemon.idle_exit_secs),
         ),
+        (
+            "守护进程日志级别 (log_level)",
+            format!("◀ {} ▶", state.draft.daemon.log_level),
+        ),
+        (
+            "单日志文件轮转上限",
+            format!("{} MB", state.draft.daemon.max_log_size_mb),
+        ),
     ];
 
     render_kv_list(

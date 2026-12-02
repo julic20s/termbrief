@@ -2,6 +2,7 @@ mod config;
 mod daemon;
 mod ipc;
 mod llm;
+mod logging;
 mod memory;
 mod redactor;
 mod terminal;
@@ -100,11 +101,33 @@ enum Commands {
         #[command(subcommand)]
         action: Option<ConfigAction>,
     },
+    /// 查看、实时追踪或管理后台守护进程日志 (~/.local/share/termbrief/daemon.log)
+    #[command(visible_alias = "log")]
+    Logs {
+        /// 实时持续输出新增日志 (类似 tail -f，按 Ctrl+C 停止)
+        #[arg(short, long)]
+        follow: bool,
+        /// 显示末尾多少行日志
+        #[arg(short = 'n', long, default_value_t = 50)]
+        lines: usize,
+        /// 仅打印日志文件路径
+        #[arg(long)]
+        path: bool,
+        /// 清空当前日志文件与轮转备份
+        #[arg(long)]
+        clear: bool,
+        /// 快速修改守护进程日志级别并立即热生效 (error | warn | info | debug | trace)
+        #[arg(long)]
+        level: Option<String>,
+    },
     /// 启动或控制后台守护进程 tbriefd
     Daemon {
         /// 停止正在运行的后台守护进程
         #[arg(long)]
         stop: bool,
+        /// 重启后台守护进程（升级二进制后使用）
+        #[arg(long)]
+        restart: bool,
         /// 热重载守护进程配置
         #[arg(long)]
         reload: bool,
@@ -313,15 +336,45 @@ async fn run_async_cli(paths: AppPaths, command: Option<Commands>) -> Result<()>
     });
 
     match cmd {
-        Commands::Daemon { stop, reload } => {
-            if stop {
+        Commands::Logs {
+            follow,
+            lines,
+            path,
+            clear,
+            level,
+        } => handle_logs_cmd(&paths, follow, lines, path, clear, level).await,
+        Commands::Daemon {
+            stop,
+            restart,
+            reload,
+        } => {
+            if stop || restart {
                 if paths.socket_file.exists() {
                     let _ = send_request(&paths, &IpcRequest::Shutdown, false).await;
-                    println!("已停止 tbriefd 后台守护进程。");
-                } else {
+                    for _ in 0..20 {
+                        if !paths.socket_file.exists() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    let _ = fs::remove_file(&paths.socket_file);
+                    if !restart {
+                        println!("已停止 tbriefd 后台守护进程。");
+                        return Ok(());
+                    }
+                } else if !restart {
                     println!("tbriefd 当前未运行。");
+                    return Ok(());
                 }
-                return Ok(());
+
+                if restart {
+                    spawn_daemon_detached(&paths)?;
+                    let resp = send_request(&paths, &IpcRequest::Ping, true).await?;
+                    if let IpcResponse::Pong { pid, version, .. } = resp {
+                        println!("已重启 tbriefd 后台守护进程 (PID {}, v{})。", pid, version);
+                    }
+                    return Ok(());
+                }
             }
             if reload {
                 let _ = send_request(&paths, &IpcRequest::ReloadConfig, true).await?;
@@ -331,7 +384,7 @@ async fn run_async_cli(paths: AppPaths, command: Option<Commands>) -> Result<()>
 
             paths.ensure_dirs()?;
             let cfg = Config::load(&paths.config_file)?;
-            init_daemon_logging(&paths, &cfg.daemon.log_level);
+            logging::init_daemon_logging(&paths, &cfg.daemon);
             daemon::run_daemon_server(paths, cfg).await
         }
         Commands::Tui => tui::run_config_tui(&paths).await,
@@ -532,6 +585,10 @@ async fn handle_status_cmd(paths: &AppPaths) -> Result<()> {
         println!(
             "当前会话 ID      : {}",
             std::env::var("TERMBRIEF_SESSION_ID").unwrap_or_else(|_| "(未在集成 Shell 中)".into())
+        );
+        println!(
+            "运行日志文件     : {} (使用 `tbrief logs -f` 实时查看)",
+            paths.log_file.display()
         );
     }
 
@@ -787,19 +844,107 @@ fn require_session_id(override_id: Option<String>) -> Result<String> {
     )
 }
 
-fn init_daemon_logging(paths: &AppPaths, level: &str) {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(level));
-
-    if let Ok(file) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&paths.log_file)
-    {
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_ansi(false)
-            .with_writer(std::sync::Mutex::new(file))
-            .try_init();
+async fn handle_logs_cmd(
+    paths: &AppPaths,
+    follow: bool,
+    lines: usize,
+    show_path: bool,
+    clear: bool,
+    set_level: Option<String>,
+) -> Result<()> {
+    if show_path {
+        println!("{}", paths.log_file.display());
+        return Ok(());
     }
+
+    if let Some(lvl) = set_level {
+        let mut cfg = Config::load(&paths.config_file)?;
+        cfg.set_key("daemon.log_level", &lvl)?;
+        cfg.save(&paths.config_file)?;
+        if paths.socket_file.exists() {
+            let _ = send_request(paths, &IpcRequest::ReloadConfig, false).await;
+        }
+        println!(
+            "已将日志级别设为 '{}' 并热同步至 tbriefd (日志文件: {})",
+            cfg.daemon.log_level,
+            paths.log_file.display()
+        );
+        if !follow && !clear {
+            return Ok(());
+        }
+    }
+
+    if clear {
+        if paths.log_file.exists() {
+            OpenOptions::new().write(true).truncate(true).open(&paths.log_file)?;
+        }
+        let backup = paths.log_file.with_extension("log.1");
+        let _ = fs::remove_file(backup);
+        println!("已清空日志文件: {}", paths.log_file.display());
+        if !follow {
+            return Ok(());
+        }
+    }
+
+    let cfg = Config::load(&paths.config_file).unwrap_or_default();
+    eprintln!(
+        "=== termbrief 运行日志 ({}, level={}) ===",
+        paths.log_file.display(),
+        cfg.daemon.log_level
+    );
+
+    if !paths.log_file.exists() {
+        if !follow {
+            println!("(日志文件尚未生成，执行任意命令唤醒守护进程后将自动输出日志)");
+            return Ok(());
+        }
+        paths.ensure_dirs()?;
+        let _ = OpenOptions::new().create(true).append(true).open(&paths.log_file);
+    }
+
+    let content = fs::read_to_string(&paths.log_file).unwrap_or_default();
+    let all_lines: Vec<&str> = content.lines().collect();
+    let start = all_lines.len().saturating_sub(lines);
+    for l in &all_lines[start..] {
+        println!("{}", l);
+    }
+
+    if !follow {
+        return Ok(());
+    }
+
+    let mut pos = fs::metadata(&paths.log_file).map(|m| m.len()).unwrap_or(0);
+    let mut stdout = io::stdout();
+
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                break;
+            }
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                let Ok(meta) = fs::metadata(&paths.log_file) else {
+                    continue;
+                };
+                if meta.len() < pos {
+                    // Log file was rotated or truncated
+                    pos = 0;
+                }
+                if meta.len() > pos {
+                    if let Ok(mut f) = fs::File::open(&paths.log_file) {
+                        use std::io::{Seek, SeekFrom};
+                        if f.seek(SeekFrom::Start(pos)).is_ok() {
+                            let mut buf = Vec::new();
+                            if let Ok(n) = f.read_to_end(&mut buf) {
+                                pos += n as u64;
+                                let _ = stdout.write_all(&buf);
+                                let _ = stdout.flush();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
