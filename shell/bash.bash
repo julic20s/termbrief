@@ -22,7 +22,10 @@ if [[ "${TERMBRIEF_WRAPPED:-}" != "1" ]] &&
 fi
 
 __TBRIEF_INITIALIZED=1
-export TERMBRIEF_SESSION_ID="${TERMBRIEF_SESSION_ID:-tbrief-bash-$$-$(date +%s)}"
+if [[ -z "${TERMBRIEF_SESSION_ID:-}" || "${TERMBRIEF_SESSION_PID:-}" != "$$" ]]; then
+  export TERMBRIEF_SESSION_ID="tbrief-bash-$$-$(date +%s)"
+  export TERMBRIEF_SESSION_PID="$$"
+fi
 __TBRIEF_TITLE_PATH="$("$__TBRIEF_BIN" title-cache-path "$TERMBRIEF_SESSION_ID" 2>/dev/null)"
 if [[ -n "$__TBRIEF_TITLE_PATH" ]]; then
   __TBRIEF_CMD_MARKER_FILE="${__TBRIEF_TITLE_PATH}.cmd"

@@ -12,8 +12,9 @@ else
 end
 
 set -g __TBRIEF_INITIALIZED 1
-if not set -q TERMBRIEF_SESSION_ID
+if not set -q TERMBRIEF_SESSION_ID; or test "$TERMBRIEF_SESSION_PID" != "$fish_pid"
     set -gx TERMBRIEF_SESSION_ID "tbrief-fish-$fish_pid-"(date +%s)
+    set -gx TERMBRIEF_SESSION_PID "$fish_pid"
 end
 
 function tbr

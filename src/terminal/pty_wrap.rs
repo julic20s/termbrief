@@ -94,13 +94,13 @@ pub fn run_pty_wrapper(
         let _ = fs::set_permissions(&pty_dir, fs::Permissions::from_mode(0o700));
     }
 
-    let session_id = std::env::var("TERMBRIEF_SESSION_ID").unwrap_or_else(|_| {
-        format!(
-            "tbrief-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_millis()
-        )
-    });
+    // Always mint a fresh session ID for each PTY wrapper instance so inherited
+    // `TERMBRIEF_SESSION_ID` values from parent shells or IDE env restoration never collide.
+    let session_id = format!(
+        "tbrief-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_millis()
+    );
 
     // Preserve outer TTY path so OSC title updates reach the real outer terminal!
     let outer_tty = crate::terminal::current_tty_path();
@@ -117,6 +117,9 @@ pub fn run_pty_wrapper(
     let c_wrapped_val = CString::new("1")?;
     let c_sid_key = CString::new("TERMBRIEF_SESSION_ID")?;
     let c_sid_val = CString::new(session_id.as_str()).context("Invalid session ID")?;
+    let c_spid_key = CString::new("TERMBRIEF_SESSION_PID")?;
+    // Pre-allocate buffer for child PID string (`getpid()` after `fork()`).
+    let mut spid_buf = [0u8; 32];
     let c_tty_pair = match outer_tty {
         Some(tty) => Some((
             CString::new("TERMBRIEF_OUTER_TTY")?,
@@ -173,6 +176,15 @@ pub fn run_pty_wrapper(
             }
             libc::setenv(c_wrapped_key.as_ptr(), c_wrapped_val.as_ptr(), 1);
             libc::setenv(c_sid_key.as_ptr(), c_sid_val.as_ptr(), 1);
+            let child_pid = libc::getpid();
+            let spid_len = format_i32_to_cstr(child_pid, &mut spid_buf);
+            if spid_len > 0 {
+                libc::setenv(
+                    c_spid_key.as_ptr(),
+                    spid_buf.as_ptr().cast::<libc::c_char>(),
+                    1,
+                );
+            }
             if let Some((ref k, ref v)) = c_tty_pair {
                 libc::setenv(k.as_ptr(), v.as_ptr(), 1);
             }
@@ -364,6 +376,24 @@ pub fn run_pty_wrapper(
         1
     };
     Ok(exit_code)
+}
+
+fn format_i32_to_cstr(mut val: i32, buf: &mut [u8; 32]) -> usize {
+    if val <= 0 {
+        return 0;
+    }
+    let mut tmp = [0u8; 32];
+    let mut n = 0usize;
+    while val > 0 && n < tmp.len() - 1 {
+        tmp[n] = b'0' + (val % 10) as u8;
+        val /= 10;
+        n += 1;
+    }
+    for i in 0..n {
+        buf[i] = tmp[n - 1 - i];
+    }
+    buf[n] = 0;
+    n
 }
 
 fn flush_vt100_snapshot(parser: &vt100::Parser, snap_path: &std::path::Path) {

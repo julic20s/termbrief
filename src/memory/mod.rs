@@ -311,11 +311,13 @@ impl MemoryStore {
         git_root: Option<&str>,
     ) -> Result<SessionRecord> {
         let now = chrono::Utc::now().timestamp();
-        let inferred_pid = extract_pid_from_session_id(session_id).or(pid);
+        // Prefer the explicit live shell/wrapper PID over any PID embedded in `session_id`,
+        // because `session_id` may originate from a custom name or legacy/re-attached context.
+        let resolved_input_pid = pid.or_else(|| extract_pid_from_session_id(session_id));
         if let Some(existing) = self.get_session(session_id)? {
             let resolved_pid = match existing.pid {
                 Some(old_p) if is_pid_alive(old_p) => Some(old_p),
-                _ => inferred_pid.or(existing.pid),
+                _ => resolved_input_pid.or(existing.pid),
             };
             self.conn.execute(
                 r#"
@@ -364,7 +366,7 @@ impl MemoryStore {
             params![
                 session_id,
                 shell,
-                inferred_pid.map(i64::from),
+                resolved_input_pid.map(i64::from),
                 tty,
                 term_program,
                 pane_id,
@@ -1071,5 +1073,33 @@ mod tests {
             .unwrap();
         assert_eq!(store.list_active_sessions(86400).unwrap().len(), 1);
         assert_eq!(store.list_sibling_panes("@1").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_upsert_session_prefers_explicit_live_pid_over_session_id_pid() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("pid_override.db");
+        let store = MemoryStore::open(&db_path, MemoryConfig::default()).unwrap();
+
+        let live_pid = std::process::id();
+        let stale_sid = "tbrief-zsh-99999999-1796198000";
+        let rec = store
+            .upsert_session(
+                stale_sid,
+                "zsh",
+                Some(live_pid),
+                Some("/dev/pts/1"),
+                Some("vscode"),
+                None,
+                None,
+                "~/workspace",
+                None,
+            )
+            .unwrap();
+        assert_eq!(rec.pid, Some(live_pid));
+
+        let reaped = store.reap_dead_sessions().unwrap();
+        assert!(reaped.is_empty());
+        assert_eq!(store.list_active_sessions(86400).unwrap().len(), 1);
     }
 }

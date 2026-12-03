@@ -34,7 +34,10 @@ export DISABLE_AUTO_TITLE="true"
 zmodload zsh/datetime 2>/dev/null
 zmodload zsh/mathfunc 2>/dev/null
 
-export TERMBRIEF_SESSION_ID="${TERMBRIEF_SESSION_ID:-tbrief-zsh-$$-${EPOCHSECONDS:-$(date +%s)}}"
+if [[ -z "${TERMBRIEF_SESSION_ID:-}" || "${TERMBRIEF_SESSION_PID:-}" != "$$" ]]; then
+  export TERMBRIEF_SESSION_ID="tbrief-zsh-$$-${EPOCHSECONDS:-$(date +%s)}"
+  export TERMBRIEF_SESSION_PID="$$"
+fi
 typeset -g __TBRIEF_TITLE_FILE="$("$__TBRIEF_BIN" title-cache-path "$TERMBRIEF_SESSION_ID" 2>/dev/null)"
 typeset -gi __TBRIEF_CMD_ACTIVE=0
 typeset -gF __TBRIEF_CMD_START=0
